@@ -172,14 +172,14 @@ describe('computeDashboardAnalytics', () => {
     expect(result.siteRecommendations[0].healthStatus).toBe('critical');
   });
 
-  it('marks site as WARNING (not CRITICAL) when Signal Quality < 75% but Unlock/Alarm/VA NOK are 0, and NORMAL when all within range', () => {
+  it('marks site as WARNING (not CRITICAL) when Signal Quality < 60% but Unlock/Alarm/VA NOK are 0, and NORMAL when >= 60%', () => {
     const sites: TxSiteRecord[] = [
       { site_code: 'TX-BDL-001', city_name: 'Bandar Lampung', is_sfn: true },
       { site_code: 'TX-PTK-001', city_name: 'Pontianak', is_sfn: false },
     ];
 
     const readings: RawMeterReadingRow[] = [
-      // TX-BDL-001: SQ 68% (<75%) tapi Unlock=0, Alarm=0, V/A NOK=0 -> harus WARNING (bukan CRITICAL)
+      // TX-BDL-001: SQ 55% (<60%) tapi Unlock=0, Alarm=0, V/A NOK=0 -> harus WARNING (bukan CRITICAL)
       {
         site_code: 'TX-BDL-001',
         period_month: '2026-11',
@@ -199,7 +199,7 @@ describe('computeDashboardAnalytics', () => {
         device_model: 'Dexing NDS3975C',
         parameter_name: 'Signal Quality (%)',
         unit: '%',
-        numeric_value: 68,
+        numeric_value: 55,
         text_value: null,
       },
       // TX-PTK-001: semua normal -> NORMAL

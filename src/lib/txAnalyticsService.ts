@@ -636,7 +636,7 @@ export function computeDashboardAnalytics(params: {
           b.sqN += 1;
           irdBucket.set(r.logged_at, b);
 
-          if (val < 70) {
+          if (val < 60) {
             anomalies.push({
               id: `sq-${idx}`,
               loggedAt: r.logged_at,
@@ -650,7 +650,7 @@ export function computeDashboardAnalytics(params: {
               valueDisplay: `${round2(val)}%`,
               anomalyType: 'Signal Quality Rendah',
               severity: val < 40 ? 'critical' : 'warning',
-              note: `Signal Quality di bawah 70% (${round2(val)}%).`,
+              note: `Signal Quality di bawah 60% (${round2(val)}%).`,
             });
           }
         }
@@ -937,11 +937,11 @@ export function computeDashboardAnalytics(params: {
         recs.push(
           `Signal Quality rata-rata kritis (${sqAvg}%): segera inspeksi interferensi RF/5G C-band, filter BPF, dan redaman kabel koaksial.`
         );
-      } else if (sqAvg !== null && sqAvg < 75) {
-        // Tanpa Unlock/Alarm/Video-Audio NOK, Signal Quality 40-75% hanya berstatus WARNING (bukan CRITICAL)
+      } else if (sqAvg !== null && sqAvg < 60) {
+        // Tanpa Unlock/Alarm/Video-Audio NOK, Signal Quality 40-60% hanya berstatus WARNING (bukan CRITICAL)
         isWarning = true;
         recs.push(
-          `Signal Quality rata-rata ${sqAvg}% (< 75%, tanpa Unlock/Alarm): lakukan monitoring tren dan cek filter BPF/konektor RF saat preventive maintenance.`
+          `Signal Quality rata-rata ${sqAvg}% (< 60%, tanpa Unlock/Alarm): lakukan monitoring tren dan cek filter BPF/konektor RF saat preventive maintenance.`
         );
       }
 

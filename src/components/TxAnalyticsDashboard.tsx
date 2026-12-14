@@ -877,7 +877,7 @@ export default function TxAnalyticsDashboard({
               <option value="Encoder Alarm">Encoder Alarm (=2)</option>
               <option value="Video/Audio Nok">Video/Audio NOK (=2)</option>
               <option value="C/N Rendah">C/N Rendah (&lt;10 dB)</option>
-              <option value="Signal Quality Rendah">Signal Quality Rendah (&lt;70%)</option>
+              <option value="Signal Quality Rendah">Signal Quality Rendah (&lt;60%)</option>
               <option value="Bitrate Drop/Lonjakan">Bitrate Drop/Lonjakan</option>
             </select>
           </div>
