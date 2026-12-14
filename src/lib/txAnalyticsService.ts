@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { formatSupabaseError } from './tomsIngestService';
-import { classifyTomsEquipmentType } from './tomsLogsheetParser';
+import { classifyTomsEquipmentType, inferCityFromSiteCode, isKnownSfnSiteCode } from './tomsLogsheetParser';
 
 export type EquipmentCategoryFilter = 'ALL' | 'ENCODER' | 'IRD';
 export type EquipmentCategory = 'IRD' | 'ENCODER' | 'OTHER';
@@ -260,8 +260,19 @@ export async function fetchAnalyticsMetadata(supabase: SupabaseClient): Promise<
     new Set((batchRows ?? []).map((b) => b.period_month as string).filter(Boolean))
   ).sort().reverse();
 
+  const normalizedSites: TxSiteRecord[] = ((siteRows ?? []) as TxSiteRecord[]).map((s) => {
+    const inferred = inferCityFromSiteCode(s.site_code);
+    const city =
+      !s.city_name || /^unknown/i.test(s.city_name.trim()) ? inferred : s.city_name;
+    return {
+      ...s,
+      city_name: city,
+      is_sfn: s.is_sfn || isKnownSfnSiteCode(s.site_code),
+    };
+  });
+
   return {
-    sites: (siteRows ?? []) as TxSiteRecord[],
+    sites: normalizedSites,
     months,
   };
 }

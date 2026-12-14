@@ -67,51 +67,75 @@ interface ColumnMapping {
   unit?: string | null;
 }
 
+const EXACT_SITE_CITY_MAP: Record<string, string> = {
+  'TX-PLK-001': 'Palangkaraya 1',
+  'TX-PLK-002': 'Palangkaraya 2',
+  'TX-PTK-001': 'Pontianak 1',
+  'TX-PTK-002': 'Pontianak 2',
+};
+
+const SFN_CITY_CODES = new Set(['BKT', 'KRS', 'SGR', 'SLK']);
+
 const CITY_FALLBACK_MAP: Record<string, string> = {
   AMQ: 'Ambon',
   BDG: 'Bandung',
   BDL: 'Bandar Lampung',
   BJM: 'Banjarmasin',
   BKL: 'Bengkulu',
+  BKT: 'Bukittinggi',
   BNA: 'Banda Aceh',
   BPN: 'Balikpapan',
   BTM: 'Batam',
   CBN: 'Cirebon',
+  CLG: 'Cilegon',
   DPS: 'Denpasar',
   GTO: 'Gorontalo',
+  JBI: 'Jambi',
   JBR: 'Jember',
   JKT: 'Jakarta',
   JMB: 'Jambi',
   JYP: 'Jayapura',
   KDI: 'Kendari',
   KDR: 'Kediri',
+  KND: 'Kendari',
   KPG: 'Kupang',
+  KRS: 'Karangasem',
+  KTK: 'Kualatungkal',
   MDC: 'Manado',
   MDN: 'Medan',
   MGL: 'Magelang',
   MKS: 'Makassar',
   MLG: 'Malang',
+  MND: 'Manado',
+  MNK: 'Manokwari',
+  MRK: 'Merauke',
   MTR: 'Mataram',
   PDG: 'Padang',
+  PKB: 'Pekanbaru',
   PKL: 'Pekalongan',
   PKP: 'Pangkalpinang',
   PKU: 'Pekanbaru',
-  PLK: 'Palangkaraya',
+  PLK: 'Palangkaraya 1',
   PLM: 'Palembang',
   PLU: 'Palu',
-  PMS: 'Pematangsiantar',
-  PTK: 'Pontianak',
+  PMS: 'Pematang Siantar',
+  PNN: 'Painan',
+  PTK: 'Pontianak 1',
   PWT: 'Purwokerto',
   SBY: 'Surabaya',
+  SGR: 'Singaraja',
   SKB: 'Sukabumi',
+  SLK: 'Solok',
   SLO: 'Solo',
   SMD: 'Samarinda',
   SMG: 'Semarang',
+  SOE: 'Soe',
   SOQ: 'Sorong',
   SRG: 'Serang',
   TGL: 'Tegal',
   TNA: 'Ternate',
   TPG: 'Tanjungpinang',
+  TRT: 'Ternate',
   TSM: 'Tasikmalaya',
   UPG: 'Makassar',
   YGY: 'Yogyakarta',
@@ -438,10 +462,14 @@ export function extractMetadataFromFileName(fileName: string): {
   };
 }
 
-function inferCityFromSiteCode(siteCode: string): string {
-  const parts = siteCode.split('-');
+export function inferCityFromSiteCode(siteCode: string): string {
+  const upper = siteCode.toUpperCase().trim();
+  if (EXACT_SITE_CITY_MAP[upper]) {
+    return EXACT_SITE_CITY_MAP[upper];
+  }
+  const parts = upper.split('-');
   if (parts.length >= 2) {
-    const code = parts[1].toUpperCase();
+    const code = parts[1];
     if (CITY_FALLBACK_MAP[code]) {
       return CITY_FALLBACK_MAP[code];
     }
@@ -449,7 +477,15 @@ function inferCityFromSiteCode(siteCode: string): string {
   return 'Unknown City';
 }
 
-function detectSfnFlag(texts: string[]): boolean {
+export function isKnownSfnSiteCode(siteCode: string): boolean {
+  const parts = siteCode.toUpperCase().trim().split('-');
+  return parts.length >= 2 && SFN_CITY_CODES.has(parts[1]);
+}
+
+function detectSfnFlag(texts: string[], siteCode?: string): boolean {
+  if (siteCode && isKnownSfnSiteCode(siteCode)) {
+    return true;
+  }
   const joined = texts.join(' ');
   if (/\b(?:non[\s-]*sfn|mfn)\b/i.test(joined)) {
     return false;
@@ -816,8 +852,9 @@ export function parseTomsLogsheetBuffer(
   }
 
   // 2. Ekstrak cityName & flag SFN
-  const cityName = extractCityFromHeaderRows(headerTexts, siteCode);
-  const isSfn = detectSfnFlag([...headerTexts, fileName]);
+  const upperSite = siteCode.toUpperCase();
+  const cityName = EXACT_SITE_CITY_MAP[upperSite] ?? extractCityFromHeaderRows(headerTexts, siteCode);
+  const isSfn = detectSfnFlag([...headerTexts, fileName], siteCode);
   const rawHeaderTitle = `${siteCode} · ${cityName}${isSfn ? ' (SFN)' : ''}`;
 
   // 3. Ekstrak periode bulan (prioritas nama file -> header -> fallback nanti dari baris data)

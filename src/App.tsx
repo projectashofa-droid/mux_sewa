@@ -37,6 +37,7 @@ import {
 } from './lib/tomsIngestService';
 import {
   extractMetadataFromFileName,
+  inferCityFromSiteCode,
   parseTomsLogsheetBuffer,
   sanitizeCityCandidate,
   type EquipmentBlock,
@@ -45,10 +46,12 @@ import TxAnalyticsDashboard from './components/TxAnalyticsDashboard';
 
 type ActiveTab = 'upload' | 'dashboard';
 
-function cleanDisplayCity(cityName: string): string {
-  if (!cityName) return '-';
+function cleanDisplayCity(cityName: string, siteCode?: string): string {
+  if (!cityName || /^unknown/i.test(cityName.trim())) {
+    return siteCode ? inferCityFromSiteCode(siteCode) : '-';
+  }
   if (/\b(?:s\/d|diekspor|exported)\b/i.test(cityName)) {
-    return sanitizeCityCandidate(cityName) ?? 'Perlu Re-sync';
+    return sanitizeCityCandidate(cityName) ?? (siteCode ? inferCityFromSiteCode(siteCode) : 'Perlu Re-sync');
   }
   return cityName;
 }
@@ -359,21 +362,22 @@ export default function App() {
     [storedBatches]
   );
   const availableCities = useMemo(
-    () => Array.from(new Set(storedBatches.map((b) => cleanDisplayCity(b.city_name)))).sort(),
+    () =>
+      Array.from(new Set(storedBatches.map((b) => cleanDisplayCity(b.city_name, b.site_code)))).sort(),
     [storedBatches]
   );
   const availableSites = useMemo(() => {
     const filteredByCity =
       filterCity === 'ALL'
         ? storedBatches
-        : storedBatches.filter((b) => cleanDisplayCity(b.city_name) === filterCity);
+        : storedBatches.filter((b) => cleanDisplayCity(b.city_name, b.site_code) === filterCity);
     return Array.from(new Set(filteredByCity.map((b) => b.site_code))).sort();
   }, [storedBatches, filterCity]);
 
   const filteredStoredBatches = useMemo(() => {
     return storedBatches.filter((b) => {
       if (filterMonth !== 'ALL' && b.period_month !== filterMonth) return false;
-      if (filterCity !== 'ALL' && cleanDisplayCity(b.city_name) !== filterCity) return false;
+      if (filterCity !== 'ALL' && cleanDisplayCity(b.city_name, b.site_code) !== filterCity) return false;
       if (filterSite !== 'ALL' && b.site_code !== filterSite) return false;
       return true;
     });
@@ -1053,7 +1057,7 @@ export default function App() {
                               )}
                             </td>
                             <td className="whitespace-nowrap px-4 py-3 text-slate-200">
-                              {cleanDisplayCity(batch.city_name)}
+                              {cleanDisplayCity(batch.city_name, batch.site_code)}
                             </td>
                             <td className="whitespace-nowrap px-4 py-3 font-mono text-slate-300">
                               {batch.period_month}

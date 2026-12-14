@@ -206,8 +206,8 @@ describe('parseTomsLogsheetBuffer', () => {
     const p1 = parseTomsLogsheetBuffer(buf1, 'logsheet_TX-PLK-001_2026-11-01_2026-11-25.xlsx');
     const p2 = parseTomsLogsheetBuffer(buf2, 'logsheet_TX-PLK-002_2026-11-01_2026-11-25.xlsx');
 
-    expect(p1.cityName).toBe('Palangkaraya');
-    expect(p2.cityName).toBe('Palangkaraya');
+    expect(p1.cityName).toBe('Palangkaraya 1');
+    expect(p2.cityName).toBe('Palangkaraya 2');
     expect(p1.siteCode).toBe('TX-PLK-001');
     expect(p2.siteCode).toBe('TX-PLK-002');
     expect(p1.siteCode).not.toBe(p2.siteCode);
