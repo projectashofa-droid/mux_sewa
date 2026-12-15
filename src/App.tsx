@@ -16,7 +16,6 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
-  Settings2,
   Trash2,
   XCircle,
 } from 'lucide-react';
@@ -24,7 +23,6 @@ import {
   createSupabaseClient,
   DEFAULT_SUPABASE_URL,
   getSupabaseConfig,
-  saveSupabaseConfig,
   TOMS_STORAGE_BUCKET,
 } from './lib/supabase';
 import {
@@ -91,12 +89,10 @@ function StatusBadge({ status }: { status: 'completed' | 'empty' | 'failed' | 'p
 
 export default function App() {
   const initialConfig = useMemo(() => getSupabaseConfig(), []);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('upload');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
 
-  const [supabaseUrl, setSupabaseUrl] = useState(initialConfig.url || DEFAULT_SUPABASE_URL);
-  const [supabaseAnonKey, setSupabaseAnonKey] = useState(initialConfig.anonKey);
-  const [showSettings, setShowSettings] = useState(!initialConfig.anonKey);
-  const [configSavedMsg, setConfigSavedMsg] = useState<string | null>(null);
+  const supabaseUrl = initialConfig.url || DEFAULT_SUPABASE_URL;
+  const supabaseAnonKey = initialConfig.anonKey;
 
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [overrideMonth, setOverrideMonth] = useState('');
@@ -120,13 +116,6 @@ export default function App() {
   const [filterSite, setFilterSite] = useState('ALL');
 
   const isConfigured = Boolean(supabaseUrl.trim() && supabaseAnonKey.trim());
-
-  const handleSaveConfig = () => {
-    saveSupabaseConfig({ url: supabaseUrl, anonKey: supabaseAnonKey });
-    setConfigSavedMsg('Konfigurasi Supabase tersimpan di browser.');
-    setTimeout(() => setConfigSavedMsg(null), 3000);
-    setShowSettings(false);
-  };
 
   const loadHistory = useCallback(async () => {
     if (!supabaseUrl.trim() || !supabaseAnonKey.trim()) return;
@@ -169,11 +158,7 @@ export default function App() {
   };
 
   const handleUploadAndProcess = async () => {
-    if (!selectedFiles.length) return;
-    if (!isConfigured) {
-      setShowSettings(true);
-      return;
-    }
+    if (!selectedFiles.length || !isConfigured) return;
 
     setIsProcessing(true);
     setLastRunMode('supabase');
@@ -406,20 +391,8 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {/* Navigation Tabs */}
+            {/* Navigation Tabs — Dashboard Analisa di posisi pertama */}
             <nav className="flex items-center rounded-xl border border-slate-800 bg-slate-950 p-1">
-              <button
-                type="button"
-                onClick={() => setActiveTab('upload')}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                  activeTab === 'upload'
-                    ? 'bg-indigo-600 text-white shadow'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <CloudUpload className="h-3.5 w-3.5" />
-                Upload &amp; Riwayat Batch
-              </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('dashboard')}
@@ -432,94 +405,24 @@ export default function App() {
                 <BarChart3 className="h-3.5 w-3.5" />
                 Dashboard Analisa TX
               </button>
-            </nav>
-
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ring-1 ${
-                isConfigured
-                  ? 'bg-emerald-500/10 text-emerald-300 ring-emerald-500/30'
-                  : 'bg-amber-500/10 text-amber-300 ring-amber-500/30'
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  isConfigured ? 'bg-emerald-400' : 'bg-amber-400'
+              <button
+                type="button"
+                onClick={() => setActiveTab('upload')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  activeTab === 'upload'
+                    ? 'bg-indigo-600 text-white shadow'
+                    : 'text-slate-400 hover:text-slate-200'
                 }`}
-              />
-              {isConfigured ? 'Connected' : 'Anon Key Kosong'}
-            </span>
-
-            <button
-              type="button"
-              onClick={() => setShowSettings((s) => !s)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
-            >
-              <Settings2 className="h-3.5 w-3.5" />
-              Konfigurasi
-            </button>
+              >
+                <CloudUpload className="h-3.5 w-3.5" />
+                Upload &amp; Riwayat Batch
+              </button>
+            </nav>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6 lg:px-8">
-        {/* Supabase Config Drawer */}
-        {showSettings && (
-          <section className="rounded-2xl border border-indigo-500/30 bg-slate-900/90 p-5 shadow-lg">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Database className="h-4 w-4 text-indigo-400" />
-                Koneksi Proyek Supabase (dqdffbgxusdmsuhjcqxr)
-              </h2>
-              {configSavedMsg && (
-                <span className="text-xs font-medium text-emerald-400">{configSavedMsg}</span>
-              )}
-            </div>
-            <div className="grid gap-4 md:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-400">
-                  Supabase Project URL
-                </label>
-                <input
-                  type="url"
-                  value={supabaseUrl}
-                  onChange={(e) => setSupabaseUrl(e.target.value)}
-                  placeholder="https://dqdffbgxusdmsuhjcqxr.supabase.co"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-400">
-                  Supabase Anon Key (atau set VITE_SUPABASE_ANON_KEY di .env)
-                </label>
-                <input
-                  type="password"
-                  value={supabaseAnonKey}
-                  onChange={(e) => setSupabaseAnonKey(e.target.value)}
-                  placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-            </div>
-            <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-slate-400">
-                Jalankan migrasi{' '}
-                <code className="text-indigo-300">20261211000001_init_toms_rented_mux.sql</code> dan{' '}
-                <code className="text-indigo-300">
-                  20261211000002_fix_rls_view_and_batch_sync.sql
-                </code>{' '}
-                di SQL Editor Supabase.
-              </p>
-              <button
-                type="button"
-                onClick={handleSaveConfig}
-                className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500"
-              >
-                Simpan Konfigurasi
-              </button>
-            </div>
-          </section>
-        )}
-
         {activeTab === 'dashboard' ? (
           <TxAnalyticsDashboard
             supabaseUrl={supabaseUrl}
