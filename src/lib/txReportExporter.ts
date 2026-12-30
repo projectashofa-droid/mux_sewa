@@ -5,8 +5,6 @@ import {
   formatWibDateTime,
   type DashboardAnalyticsResult,
   type FreshnessMetadata,
-  type IrdCnSeriesMeta,
-  type IrdCnWeeklyPoint,
 } from './txAnalyticsService';
 
 export interface ReportFilterContext {
@@ -47,152 +45,14 @@ function fmtNum(val: number | null, suffix = ''): string {
   return `${val.toLocaleString('id-ID')}${suffix}`;
 }
 
-const PDF_IRD_COLORS: Array<[number, number, number]> = [
-  [15, 118, 110], // IRD-1 teal
-  [194, 65, 12],  // IRD-2 orange
-  [37, 99, 235],  // IRD-3 blue
-  [124, 58, 237], // IRD-4 purple
-  [219, 39, 119], // IRD-5 pink
-  [5, 150, 105],  // IRD-6 emerald
+const PPTX_IRD_COLORS = [
+  '0F766E', // IRD-1 teal
+  'C2410C', // IRD-2 orange
+  '2563EB', // IRD-3 blue
+  '7C3AED', // IRD-4 purple
+  'DB2777', // IRD-5 pink
+  '059669', // IRD-6 emerald
 ];
-
-/**
- * Menggambar grafik vektor C/N tiap IRD per minggu (M1-M4) langsung ke dokumen jsPDF.
- */
-function drawIrdCnWeeklyChartOnPdf(
-  doc: jsPDF,
-  opts: {
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-    subtitle: string;
-    series: IrdCnSeriesMeta[];
-    weeklyTrend: IrdCnWeeklyPoint[];
-  }
-): void {
-  const { x, y, w, h, subtitle, series, weeklyTrend } = opts;
-  const visibleSeries = series.slice(0, 6);
-  if (visibleSeries.length === 0 || weeklyTrend.length === 0) return;
-
-  // Card border & background
-  doc.setFillColor(255, 255, 255);
-  doc.setDrawColor(226, 232, 240);
-  doc.setLineWidth(0.35);
-  doc.roundedRect(x, y, w, h, 2.5, 2.5, 'FD');
-
-  // Teal Header Bar (mengikuti gaya referensi Tren Performa Operasional)
-  doc.setFillColor(15, 118, 110);
-  doc.roundedRect(x + 3, y + 3, w - 6, 8, 1.5, 1.5, 'F');
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9.5);
-  doc.setTextColor(255, 255, 255);
-  doc.text('Tren Performa Operasional - C/N tiap IRD per Minggu', x + w / 2, y + 8.3, {
-    align: 'center',
-  });
-
-  // Subtitle
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8);
-  doc.setTextColor(71, 85, 105);
-  doc.text(sanitizeReportText(subtitle), x + w / 2, y + 15, { align: 'center' });
-
-  // Collect all numeric values for auto-scaled Y axis
-  const allVals: number[] = [];
-  for (const pt of weeklyTrend) {
-    for (const s of visibleSeries) {
-      const v = pt[s.key];
-      if (typeof v === 'number' && Number.isFinite(v)) allVals.push(v);
-    }
-  }
-  if (allVals.length === 0) return;
-
-  const rawMin = Math.min(...allVals);
-  const rawMax = Math.max(...allVals);
-  const span = rawMax - rawMin;
-  const pad = span < 0.4 ? 0.25 : span * 0.18;
-  const yMin = Math.floor((rawMin - pad) * 10) / 10;
-  const yMax = Math.ceil((rawMax + pad) * 10) / 10;
-  const yRange = Math.max(0.2, yMax - yMin);
-
-  const plotX = x + 16;
-  const plotY = y + 19;
-  const plotW = w - 24;
-  const plotH = h - 38;
-
-  // Gridlines & Y-axis labels (5 steps)
-  const steps = 4;
-  doc.setFontSize(7.2);
-  doc.setTextColor(100, 116, 139);
-  for (let i = 0; i <= steps; i++) {
-    const frac = i / steps;
-    const gy = plotY + plotH - frac * plotH;
-    const valLabel = (yMin + frac * yRange).toFixed(1);
-    doc.setDrawColor(226, 232, 240);
-    doc.setLineWidth(0.25);
-    doc.line(plotX, gy, plotX + plotW, gy);
-    doc.text(valLabel, plotX - 2, gy + 1.2, { align: 'right' });
-  }
-
-  // X-axis baseline & M1..M4 labels
-  doc.setDrawColor(148, 163, 184);
-  doc.setLineWidth(0.35);
-  doc.line(plotX, plotY + plotH, plotX + plotW, plotY + plotH);
-
-  const nPts = weeklyTrend.length;
-  const getX = (idx: number) =>
-    nPts === 1 ? plotX + plotW / 2 : plotX + (idx / (nPts - 1)) * plotW;
-  const getY = (val: number) => plotY + plotH - ((val - yMin) / yRange) * plotH;
-
-  weeklyTrend.forEach((pt, idx) => {
-    const px = getX(idx);
-    doc.setTextColor(71, 85, 105);
-    doc.setFontSize(7.8);
-    doc.text(pt.weekLabel, px, plotY + plotH + 4.5, { align: 'center' });
-  });
-
-  // Draw each IRD series line + circle markers
-  visibleSeries.forEach((s, sIdx) => {
-    const [r, g, b] = PDF_IRD_COLORS[sIdx % PDF_IRD_COLORS.length];
-    doc.setDrawColor(r, g, b);
-    doc.setFillColor(r, g, b);
-    doc.setLineWidth(0.75);
-
-    const coords: Array<{ cx: number; cy: number }> = [];
-    weeklyTrend.forEach((pt, pIdx) => {
-      const val = pt[s.key];
-      if (typeof val === 'number' && Number.isFinite(val)) {
-        coords.push({ cx: getX(pIdx), cy: getY(val) });
-      }
-    });
-
-    for (let i = 1; i < coords.length; i++) {
-      doc.line(coords[i - 1].cx, coords[i - 1].cy, coords[i].cx, coords[i].cy);
-    }
-    for (const c of coords) {
-      doc.circle(c.cx, c.cy, 1.15, 'F');
-    }
-  });
-
-  // Legend row at bottom of card
-  const legendY = y + h - 7.5;
-  const colW = Math.min(44, (w - 12) / visibleSeries.length);
-  const startX = x + (w - colW * visibleSeries.length) / 2;
-
-  visibleSeries.forEach((s, sIdx) => {
-    const [r, g, b] = PDF_IRD_COLORS[sIdx % PDF_IRD_COLORS.length];
-    const lx = startX + sIdx * colW;
-    doc.setFillColor(r, g, b);
-    doc.circle(lx + 2, legendY - 0.8, 1.2, 'F');
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.3);
-    doc.setTextColor(30, 41, 59);
-    const labelText = sanitizeReportText(
-      `${s.key}${s.cnAvg !== null ? ` (${s.cnAvg} dB)` : ''}`
-    );
-    doc.text(labelText, lx + 4.8, legendY);
-  });
-}
 
 function statusPalette(status: 'normal' | 'warning' | 'critical'): {
   hexBg: string;
@@ -273,20 +133,6 @@ export function exportAnalyticsToPdf(
     headStyles: { fillColor: [51, 65, 85], textColor: 255, fontSize: 8.5 },
     styles: { font: 'helvetica', fontSize: 8.5, cellPadding: 2.5 },
   });
-
-  // 1b. Grafik Vektor C/N tiap IRD per Minggu (M1-M4) di halaman pertama
-  if (analytics.irdCnSeries.length > 0 && analytics.irdCnWeeklyTrend.length > 0) {
-    const chartY = 112;
-    drawIrdCnWeeklyChartOnPdf(doc, {
-      x: 14,
-      y: chartY,
-      w: 269,
-      h: 86,
-      subtitle: `C/N tiap IRD per minggu (dB, ${ctx.includeOutliers ? 'termasuk outlier' : 'bersih'}) - ${analytics.irdCnSeries.length} unit IRD`,
-      series: analytics.irdCnSeries,
-      weeklyTrend: analytics.irdCnWeeklyTrend,
-    });
-  }
 
   // 2. Ringkasan Status & Rekomendasi Teknis per Site
   doc.addPage();
@@ -691,117 +537,247 @@ export async function exportAnalyticsToPptx(
       });
     });
 
-    // Left Panel: Rekomendasi Teknis Otomatis
+    // 3-Column Layout (mengikuti gaya referensi: Tren C/N per IRD | Temuan Anomali | Rekomendasi)
+    const panelY = 2.25;
+    const panelH = 4.85;
+    const siteIrdChart = analytics.irdCnBySite[site.siteCode];
+    const siteAnomalies = analytics.anomalies.filter((a) => a.siteCode === site.siteCode);
+
+    // ── Column 1: Tren Performa Operasional (Chart C/N IRD-1, IRD-2, IRD-3, IRD-4...) ──
     slide.addShape('roundRect', {
       x: 0.5,
-      y: 2.35,
-      w: 5.75,
-      h: 4.65,
+      y: panelY,
+      w: 4.45,
+      h: panelH,
       fill: { color: 'FFFFFF' },
       line: { color: 'CBD5E1', pt: 0.8 },
     });
-    slide.addText('Rekomendasi Teknis Otomatis', {
-      x: 0.72,
-      y: 2.52,
-      w: 5.3,
+    slide.addShape('roundRect', {
+      x: 0.65,
+      y: panelY + 0.14,
+      w: 4.15,
       h: 0.4,
-      fontSize: 13,
-      bold: true,
-      color: '1E293B',
+      fill: { color: '0F766E' },
     });
-    const recBulletText = site.recommendations
-      .slice(0, 5)
-      .map((r) => `- ${sanitizeReportText(r)}`)
-      .join('\n\n');
-    slide.addText(recBulletText, {
-      x: 0.72,
-      y: 3.0,
-      w: 5.3,
-      h: 3.8,
-      fontSize: 10.5,
-      color: '334155',
-      valign: 'top',
+    slide.addText('Tren Performa Operasional', {
+      x: 0.65,
+      y: panelY + 0.16,
+      w: 4.15,
+      h: 0.36,
+      fontSize: 11,
+      bold: true,
+      color: 'FFFFFF',
+      align: 'center',
+      valign: 'middle',
     });
 
-    // Right Panel: Ringkasan Anomali Site (maks 5 baris agar tidak terpotong)
-    const siteAnomalies = analytics.anomalies.filter((a) => a.siteCode === site.siteCode);
+    if (siteIrdChart && siteIrdChart.series.length > 0 && siteIrdChart.weeklyTrend.length > 0) {
+      const visibleSeries = siteIrdChart.series.slice(0, 6);
+      const weekLabels = siteIrdChart.weeklyTrend.map((w) => w.weekLabel);
+
+      slide.addText(
+        `C/N tiap IRD per minggu (dB, ${ctx.includeOutliers ? 'include outlier' : 'bersih'})`,
+        {
+          x: 0.62,
+          y: panelY + 0.6,
+          w: 4.2,
+          h: 0.26,
+          fontSize: 8.5,
+          color: '475569',
+          align: 'center',
+        }
+      );
+
+      // Hitung min/max Y otomatis agar fluktuasi kecil terlihat jelas
+      const allVals: number[] = [];
+      for (const w of siteIrdChart.weeklyTrend) {
+        for (const s of visibleSeries) {
+          const v = w[s.key];
+          if (typeof v === 'number' && Number.isFinite(v)) allVals.push(v);
+        }
+      }
+      const rawMin = allVals.length ? Math.min(...allVals) : 0;
+      const rawMax = allVals.length ? Math.max(...allVals) : 20;
+      const span = rawMax - rawMin;
+      const pad = span < 0.4 ? 0.2 : span * 0.2;
+      const valAxisMinVal = Math.floor((rawMin - pad) * 10) / 10;
+      const valAxisMaxVal = Math.ceil((rawMax + pad) * 10) / 10;
+
+      const chartData = visibleSeries.map((s) => ({
+        name: s.key,
+        labels: weekLabels,
+        values: siteIrdChart.weeklyTrend.map((w) => {
+          const v = w[s.key];
+          return typeof v === 'number' && Number.isFinite(v) ? v : null;
+        }),
+      }));
+
+      slide.addChart(pptx.ChartType.line, chartData, {
+        x: 0.6,
+        y: panelY + 0.88,
+        w: 4.25,
+        h: 2.65,
+        chartColors: visibleSeries.map((_, idx) => PPTX_IRD_COLORS[idx % PPTX_IRD_COLORS.length]),
+        lineSize: 2,
+        lineSmooth: false,
+        showLegend: true,
+        legendPos: 'b',
+        legendFontSize: 8.5,
+        catAxisLabelFontSize: 8,
+        valAxisLabelFontSize: 8,
+        valAxisMinVal,
+        valAxisMaxVal,
+        showValue: false,
+      });
+
+      const irdSummaryText = visibleSeries
+        .map((s) =>
+          sanitizeReportText(
+            `${s.key} (${s.deviceModel || s.eqCode}): Avg ${fmtNum(s.cnAvg, ' dB')} (${fmtNum(s.cnMin)}-${fmtNum(s.cnMax)})`
+          )
+        )
+        .join('\n');
+      slide.addText(irdSummaryText, {
+        x: 0.65,
+        y: panelY + 3.6,
+        w: 4.15,
+        h: 1.15,
+        fontSize: 7.8,
+        color: '334155',
+        valign: 'top',
+      });
+    } else {
+      slide.addText('Tidak ada data C/N IRD pada site ini untuk periode terpilih.', {
+        x: 0.7,
+        y: panelY + 1.8,
+        w: 4.05,
+        h: 0.8,
+        fontSize: 9.5,
+        color: '64748B',
+        align: 'center',
+      });
+    }
+
+    // ── Column 2: Temuan Data Anomali ──
     slide.addShape('roundRect', {
-      x: 6.48,
-      y: 2.35,
-      w: 6.35,
-      h: 4.65,
+      x: 5.13,
+      y: panelY,
+      w: 3.9,
+      h: panelH,
       fill: { color: 'FFFFFF' },
       line: { color: 'CBD5E1', pt: 0.8 },
     });
-    slide.addText(`Ringkasan Anomali Site (${siteAnomalies.length} kejadian)`, {
-      x: 6.7,
-      y: 2.52,
-      w: 5.9,
+    slide.addShape('roundRect', {
+      x: 5.28,
+      y: panelY + 0.14,
+      w: 3.6,
       h: 0.4,
-      fontSize: 13,
+      fill: { color: 'B45309' },
+    });
+    slide.addText(`Temuan Data Anomali (${siteAnomalies.length})`, {
+      x: 5.28,
+      y: panelY + 0.16,
+      w: 3.6,
+      h: 0.36,
+      fontSize: 10.5,
       bold: true,
-      color: '1E293B',
+      color: 'FFFFFF',
+      align: 'center',
+      valign: 'middle',
     });
 
     if (siteAnomalies.length === 0) {
       slide.addShape('roundRect', {
-        x: 6.75,
-        y: 3.25,
-        w: 5.8,
-        h: 1.2,
+        x: 5.33,
+        y: panelY + 0.9,
+        w: 3.5,
+        h: 1.1,
         fill: { color: 'ECFDF5' },
         line: { color: 'A7F3D0', pt: 0.8 },
       });
       slide.addText('Tidak ada anomali terdeteksi pada site ini selama periode terpilih.', {
-        x: 6.95,
-        y: 3.55,
-        w: 5.4,
-        h: 0.6,
-        fontSize: 11,
+        x: 5.45,
+        y: panelY + 1.12,
+        w: 3.26,
+        h: 0.65,
+        fontSize: 9.5,
         bold: true,
         color: '047857',
         align: 'center',
       });
     } else {
-      const topAnomRows: PptxGenJS.TableRow[] = [
-        [
-          { text: 'Waktu WIB', options: { bold: true, fill: { color: '1E293B' }, color: 'FFFFFF' } },
-          { text: 'Perangkat', options: { bold: true, fill: { color: '1E293B' }, color: 'FFFFFF' } },
-          { text: 'Tipe', options: { bold: true, fill: { color: '1E293B' }, color: 'FFFFFF' } },
-          { text: 'Nilai', options: { bold: true, fill: { color: '1E293B' }, color: 'FFFFFF' } },
-        ],
-        ...siteAnomalies.slice(0, 5).map((a) => [
-          { text: a.wibTime },
-          { text: sanitizeReportText(a.eqCode) },
-          { text: sanitizeReportText(a.anomalyType), options: { bold: true } },
-          { text: sanitizeReportText(`${a.parameterName}: ${a.valueDisplay}`) },
-        ]),
-      ];
-
-      slide.addTable(topAnomRows, {
-        x: 6.68,
-        y: 3.02,
-        w: 5.95,
-        fontSize: 8.5,
-        border: { type: 'solid', pt: 0.5, color: 'E2E8F0' },
-        colW: [1.35, 1.15, 1.35, 2.1],
+      const anomBulletText = siteAnomalies
+        .slice(0, 6)
+        .map((a) =>
+          sanitizeReportText(
+            `- [${a.wibTime}] ${a.anomalyType} (${a.eqCode}): ${a.parameterName} = ${a.valueDisplay}`
+          )
+        )
+        .join('\n\n');
+      slide.addText(anomBulletText, {
+        x: 5.28,
+        y: panelY + 0.66,
+        w: 3.6,
+        h: 3.7,
+        fontSize: 8.2,
+        color: '334155',
+        valign: 'top',
       });
 
-      if (siteAnomalies.length > 5) {
-        slide.addText(
-          `+ ${siteAnomalies.length - 5} anomali lainnya tercatat pada laporan PDF & dashboard.`,
-          {
-            x: 6.7,
-            y: 6.45,
-            w: 5.9,
-            h: 0.35,
-            fontSize: 9,
-            italic: true,
-            color: '64748B',
-          }
-        );
+      if (siteAnomalies.length > 6) {
+        slide.addText(`+ ${siteAnomalies.length - 6} anomali lainnya tercatat di PDF & dashboard.`, {
+          x: 5.28,
+          y: panelY + 4.42,
+          w: 3.6,
+          h: 0.3,
+          fontSize: 7.8,
+          italic: true,
+          color: '64748B',
+        });
       }
     }
+
+    // ── Column 3: Rekomendasi ──
+    slide.addShape('roundRect', {
+      x: 9.21,
+      y: panelY,
+      w: 3.62,
+      h: panelH,
+      fill: { color: 'FFFFFF' },
+      line: { color: 'CBD5E1', pt: 0.8 },
+    });
+    slide.addShape('roundRect', {
+      x: 9.36,
+      y: panelY + 0.14,
+      w: 3.32,
+      h: 0.4,
+      fill: { color: '0F172A' },
+    });
+    slide.addText('Rekomendasi', {
+      x: 9.36,
+      y: panelY + 0.16,
+      w: 3.32,
+      h: 0.36,
+      fontSize: 11,
+      bold: true,
+      color: 'FFFFFF',
+      align: 'center',
+      valign: 'middle',
+    });
+
+    const recBulletText = site.recommendations
+      .slice(0, 5)
+      .map((r, i) => `${i + 1}. ${sanitizeReportText(r)}`)
+      .join('\n\n');
+    slide.addText(recBulletText, {
+      x: 9.36,
+      y: panelY + 0.66,
+      w: 3.32,
+      h: 4.05,
+      fontSize: 8.6,
+      color: '334155',
+      valign: 'top',
+    });
   }
 
   const safeSite = ctx.siteCode === 'ALL' ? 'ALL-SITES' : ctx.siteCode;
