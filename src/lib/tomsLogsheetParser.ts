@@ -78,7 +78,7 @@ const EXACT_SITE_CITY_MAP: Record<string, string> = {
   'TX-PTK-002': 'Pontianak 2',
 };
 
-const SFN_CITY_CODES = new Set(['BKT', 'KRS', 'SGR', 'SLK']);
+const SFN_CITY_CODES = new Set(['BKT', 'KRS', 'KTM', 'SGR', 'SLK']);
 
 const CITY_FALLBACK_MAP: Record<string, string> = {
   AMQ: 'Ambon',
@@ -105,6 +105,7 @@ const CITY_FALLBACK_MAP: Record<string, string> = {
   KPG: 'Kupang',
   KRS: 'Karangasem',
   KTK: 'Kualatungkal',
+  KTM: 'Kintamani',
   MDC: 'Manado',
   MDN: 'Medan',
   MGL: 'Magelang',
@@ -114,11 +115,13 @@ const CITY_FALLBACK_MAP: Record<string, string> = {
   MNK: 'Manokwari',
   MRK: 'Merauke',
   MTR: 'Mataram',
+  PBL: 'Palembang',
   PDG: 'Padang',
   PKB: 'Pekanbaru',
   PKL: 'Pekalongan',
   PKP: 'Pangkalpinang',
   PKU: 'Pekanbaru',
+  PLB: 'Palembang',
   PLK: 'Palangkaraya 1',
   PLM: 'Palembang',
   PLU: 'Palu',
