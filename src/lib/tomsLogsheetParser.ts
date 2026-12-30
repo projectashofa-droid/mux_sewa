@@ -35,6 +35,9 @@ export interface ParsedMeterReading {
   parameterName: string;
   unit: string | null;
   numericValue: number | null;
+  cleanValue: number | null;
+  isOutlier: boolean;
+  outlierReason: string | null;
   textValue: string | null;
   rawValue: string;
 }
@@ -55,6 +58,7 @@ export interface ParsedTomsLogsheet {
   meterReadings: ParsedMeterReading[];
   totalRows: number;
   totalReadings: number;
+  outlierCount: number;
   warnings: string[];
 }
 
@@ -421,6 +425,108 @@ export function normalizeNumericValue(value: unknown): {
   }
 
   return { numericValue: null, textValue: rawValue, rawValue };
+}
+
+/**
+ * Validasi rentang kewajaran parameter (Outlier & Sanity Guard):
+ * - C/N (dB) / MER: wajib 0–45 dB
+ * - Signal Quality (%) / Signal Strength (%): 0–100%
+ * - Bitrate (Mbps): 0–100 Mbps
+ * - Input Status (0=lock, 1=unlock): {0, 1}
+ * - Encoder Status (1=Normal, 2=Alarm) / Video-Audio Quality (1=Ok, 2=Nok): {1, 2}
+ * - Temperature (°C): 1–150 °C
+ */
+export function evaluateMetricSanity(
+  parameterName: string,
+  numericValue: number | null,
+  unit?: string | null
+): { isOutlier: boolean; cleanValue: number | null; outlierReason: string | null } {
+  if (numericValue === null || !Number.isFinite(numericValue)) {
+    return { isOutlier: false, cleanValue: null, outlierReason: null };
+  }
+
+  const p = parameterName.trim().replace(/\s+/g, ' ');
+  const u = (unit ?? '').trim().toLowerCase();
+
+  // 1. C/N (dB) / MER di luar 0-45 dB
+  if (/\b(?:c\s*\/\s*n|cn|mer)\b/i.test(p) && !/lock/i.test(p)) {
+    if (numericValue < 0 || numericValue > 45) {
+      return {
+        isOutlier: true,
+        cleanValue: null,
+        outlierReason: `C/N di luar rentang wajar 0-45 dB (${numericValue})`,
+      };
+    }
+  }
+
+  // 2. Signal Quality (%) di luar 0-100%
+  if (/signal\s*quality|kualitas\s*sinyal/i.test(p)) {
+    if (numericValue < 0 || numericValue > 100) {
+      return {
+        isOutlier: true,
+        cleanValue: null,
+        outlierReason: `Signal Quality di luar rentang 0-100% (${numericValue})`,
+      };
+    }
+  }
+
+  // 3. Signal Strength (%) di luar 0-100%
+  if (/signal\s*strength/i.test(p) && (u === '%' || /\(\s*%\s*\)/.test(p))) {
+    if (numericValue < 0 || numericValue > 100) {
+      return {
+        isOutlier: true,
+        cleanValue: null,
+        outlierReason: `Signal Strength (%) di luar rentang 0-100% (${numericValue})`,
+      };
+    }
+  }
+
+  // 4. Bitrate (Mbps) di luar 0-100 Mbps
+  if (/bitrate|bit\s*rate/i.test(p) && (/mbps/i.test(p) || u === 'mbps')) {
+    if (numericValue < 0 || numericValue > 100) {
+      return {
+        isOutlier: true,
+        cleanValue: null,
+        outlierReason: `Bitrate (Mbps) di luar rentang wajar 0-100 Mbps (${numericValue})`,
+      };
+    }
+  }
+
+  // 5. Status kode diskret (0/1 atau 1/2)
+  if (/input(?:[-_\s]*\d+)?\s*status/i.test(p) && /0\s*=\s*lock/i.test(p)) {
+    if (numericValue !== 0 && numericValue !== 1) {
+      return {
+        isOutlier: true,
+        cleanValue: null,
+        outlierReason: `Input Status tidak valid (harus 0/1, tercatat ${numericValue})`,
+      };
+    }
+  }
+  if (
+    (/encoder\s*status/i.test(p) && /1\s*=\s*normal/i.test(p)) ||
+    (/(?:video|audio)(?:[-_\s]*\d*)?\s*(?:quality|status)/i.test(p) && /1\s*=\s*ok/i.test(p))
+  ) {
+    if (numericValue !== 1 && numericValue !== 2) {
+      return {
+        isOutlier: true,
+        cleanValue: null,
+        outlierReason: `Kode status tidak valid (harus 1/2, tercatat ${numericValue})`,
+      };
+    }
+  }
+
+  // 6. Suhu (°C) di luar 1-150 °C
+  if (/temp|termperature/i.test(p) && (/[°⁰]c/i.test(p) || u.includes('c'))) {
+    if (numericValue < 1 || numericValue > 150) {
+      return {
+        isOutlier: true,
+        cleanValue: null,
+        outlierReason: `Suhu di luar rentang wajar 1-150 deg C (${numericValue})`,
+      };
+    }
+  }
+
+  return { isOutlier: false, cleanValue: numericValue, outlierReason: null };
 }
 
 /**
@@ -1140,6 +1246,7 @@ export function parseTomsLogsheetBuffer(
       const eqCode = col.eqCode!;
       const parameterName = col.parameterName!;
       const readingKey = `${siteCode}::${normalizedIso}::${eqCode}::${parameterName}`;
+      const sanity = evaluateMetricSanity(parameterName, numericValue, col.unit);
 
       readingMap.set(readingKey, {
         siteCode,
@@ -1150,6 +1257,9 @@ export function parseTomsLogsheetBuffer(
         parameterName,
         unit: col.unit ?? null,
         numericValue,
+        cleanValue: sanity.cleanValue,
+        isOutlier: sanity.isOutlier,
+        outlierReason: sanity.outlierReason,
         textValue,
         rawValue,
       });
@@ -1168,11 +1278,17 @@ export function parseTomsLogsheetBuffer(
   const walkaroundLogs = Array.from(walkaroundMap.values());
   const meterReadings = Array.from(readingMap.values());
   const equipmentBlocks = Array.from(equipmentMap.values());
+  const outlierCount = meterReadings.filter((r) => r.isOutlier).length;
 
   const status: 'completed' | 'empty' = walkaroundLogs.length === 0 ? 'empty' : 'completed';
   if (status === 'empty') {
     warnings.push(
       `File ${siteCode} memiliki 0 baris data walkaround; tetap dicatat di upload_batches dengan status "empty".`
+    );
+  }
+  if (outlierCount > 0) {
+    warnings.push(
+      `Terdeteksi ${outlierCount} entri outlier (nilai di luar rentang wajar, misal C/N di luar 0-45 dB); disimpan di raw_value dengan is_outlier=true.`
     );
   }
 
@@ -1192,6 +1308,7 @@ export function parseTomsLogsheetBuffer(
     meterReadings,
     totalRows: walkaroundLogs.length,
     totalReadings: meterReadings.length,
+    outlierCount,
     warnings,
   };
 }

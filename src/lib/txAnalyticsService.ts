@@ -1,6 +1,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { formatSupabaseError } from './tomsIngestService';
-import { classifyTomsEquipmentType, inferCityFromSiteCode, isKnownSfnSiteCode } from './tomsLogsheetParser';
+import {
+  classifyTomsEquipmentType,
+  evaluateMetricSanity,
+  inferCityFromSiteCode,
+  isKnownSfnSiteCode,
+} from './tomsLogsheetParser';
 
 export type EquipmentCategoryFilter = 'ALL' | 'ENCODER' | 'IRD';
 export type EquipmentCategory = 'IRD' | 'ENCODER' | 'OTHER';
@@ -19,8 +24,34 @@ export interface RawMeterReadingRow {
   device_model: string;
   parameter_name: string;
   unit: string | null;
+  raw_value?: string | null;
   numeric_value: number | null;
+  clean_value?: number | null;
+  is_outlier?: boolean | null;
+  outlier_reason?: string | null;
   text_value: string | null;
+}
+
+export interface OutlierRecord {
+  id: string;
+  loggedAt: string;
+  wibTime: string;
+  siteCode: string;
+  cityName: string;
+  eqCode: string;
+  deviceModel: string;
+  parameterName: string;
+  rawValue: string;
+  numericValue: number | null;
+  reason: string;
+}
+
+export interface FreshnessMetadata {
+  lastUploadedAt: string | null;
+  sourceFilename: string | null;
+  rowCount: number;
+  outlierCount: number;
+  batchCount: number;
 }
 
 export interface EquipmentOption {
@@ -35,16 +66,20 @@ export interface EquipmentOption {
 export interface AnalyticsKpiSummary {
   walkaroundLogs: number;
   cnAvg: number | null;
+  cnMedian: number | null;
   cnMin: number | null;
   cnMax: number | null;
   cnSamples: number;
   signalQualityAvg: number | null;
+  signalQualityMedian: number | null;
   signalQualityMin: number | null;
+  signalQualityMax: number | null;
   signalStrengthAvg: number | null;
   totalUnlock: number; // Input Status = 1
   totalEncoderAlarm: number; // Encoder Status = 2
   totalVideoAudioNok: number; // Video / Audio = 2
   totalBitrateAnomalies: number; // Drop atau lonjakan bitrate
+  outlierCount: number;
 }
 
 export interface IrdTrendPoint {
@@ -110,33 +145,20 @@ export interface SiteRecommendation {
 
 export interface DashboardAnalyticsResult {
   periodMonth: string;
-  previousMonth: string | null;
-  hasPreviousMonthData: boolean;
+  includeOutliers: boolean;
   kpi: AnalyticsKpiSummary;
-  previousKpi: AnalyticsKpiSummary | null;
   irdTrend: IrdTrendPoint[];
   encoderBitrateTrend: EncoderBitratePoint[];
   bitrateSeriesKeys: string[];
   encoderEventTrend: EncoderEventPoint[];
   anomalies: AnomalyRecord[];
+  outliers: OutlierRecord[];
   siteRecommendations: SiteRecommendation[];
   equipmentOptions: EquipmentOption[];
   totalReadingsLoaded: number;
 }
 
 const PAD2 = (n: number) => String(n).padStart(2, '0');
-
-export function getPreviousMonth(periodMonth: string): string | null {
-  const match = periodMonth.match(/^(\d{4})-(\d{2})$/);
-  if (!match) return null;
-  let year = Number(match[1]);
-  let month = Number(match[2]) - 1;
-  if (month < 1) {
-    month = 12;
-    year -= 1;
-  }
-  return `${year}-${PAD2(month)}`;
-}
 
 export function formatWibDateTime(iso: string): string {
   const d = new Date(iso);
@@ -292,13 +314,17 @@ export async function fetchMeterReadingsPaginated(
   const pageSize = 1000;
   const allRows: RawMeterReadingRow[] = [];
   let from = 0;
+  let useExtendedCols = true;
+
+  const fullCols =
+    'site_code, period_month, logged_at, eq_code, device_model, parameter_name, unit, raw_value, numeric_value, clean_value, is_outlier, outlier_reason, text_value';
+  const baseCols =
+    'site_code, period_month, logged_at, eq_code, device_model, parameter_name, unit, numeric_value, text_value';
 
   while (true) {
     let query = supabase
       .from('meter_readings')
-      .select(
-        'site_code, period_month, logged_at, eq_code, device_model, parameter_name, unit, numeric_value, text_value'
-      )
+      .select(useExtendedCols ? fullCols : baseCols)
       .eq('period_month', options.periodMonth)
       .order('logged_at', { ascending: true })
       .order('id', { ascending: true })
@@ -310,10 +336,15 @@ export async function fetchMeterReadingsPaginated(
 
     const { data, error } = await query;
     if (error) {
+      const errText = `${error.message ?? ''} ${error.code ?? ''}`;
+      if (useExtendedCols && (error.code === '42703' || /column|schema cache/i.test(errText))) {
+        useExtendedCols = false;
+        continue;
+      }
       throw new Error(`[meter_readings.select range ${from}] ${formatSupabaseError(error)}`);
     }
 
-    const page = (data ?? []) as RawMeterReadingRow[];
+    const page = (data ?? []) as unknown as RawMeterReadingRow[];
     allRows.push(...page);
     options.onProgress?.(allRows.length);
 
@@ -322,6 +353,76 @@ export async function fetchMeterReadingsPaginated(
   }
 
   return allRows;
+}
+
+/**
+ * Mengambil metadata kesegaran data (last_uploaded_at, source_filename, row_count, outlier_count)
+ * dari upload_batches untuk filter periode & site aktif.
+ */
+export async function fetchBatchFreshness(
+  supabase: SupabaseClient,
+  options: {
+    periodMonth: string;
+    siteCodes?: string[];
+  }
+): Promise<FreshnessMetadata> {
+  const buildQuery = (withOutlierCol: boolean) => {
+    let q = supabase
+      .from('upload_batches')
+      .select(
+        withOutlierCol
+          ? 'file_name, uploaded_at, processed_at, total_rows, outlier_count'
+          : 'file_name, uploaded_at, processed_at, total_rows'
+      )
+      .eq('period_month', options.periodMonth)
+      .order('uploaded_at', { ascending: false });
+    if (options.siteCodes && options.siteCodes.length > 0) {
+      q = q.in('site_code', options.siteCodes);
+    }
+    return q;
+  };
+
+  let { data, error } = await buildQuery(true);
+  if (error && (error.code === '42703' || /column|schema cache/i.test(error.message ?? ''))) {
+    const fallback = await buildQuery(false);
+    data = fallback.data;
+    error = fallback.error;
+  }
+
+  if (error || !data || data.length === 0) {
+    return {
+      lastUploadedAt: null,
+      sourceFilename: null,
+      rowCount: 0,
+      outlierCount: 0,
+      batchCount: 0,
+    };
+  }
+
+  const rows = data as unknown as Array<{
+    file_name: string;
+    uploaded_at: string | null;
+    processed_at: string | null;
+    total_rows: number | null;
+    outlier_count?: number | null;
+  }>;
+
+  const latest = rows[0];
+  let rowCount = 0;
+  let outlierCount = 0;
+  for (const r of rows) {
+    rowCount += r.total_rows ?? 0;
+    outlierCount += r.outlier_count ?? 0;
+  }
+
+  return {
+    lastUploadedAt: latest.processed_at ?? latest.uploaded_at ?? null,
+    sourceFilename:
+      rows.length === 1 ? latest.file_name : `${latest.file_name} (+${rows.length - 1} file)`,
+    rowCount,
+    outlierCount,
+    batchCount: rows.length,
+  };
 }
 
 /**
@@ -372,25 +473,21 @@ export async function fetchWalkaroundLogsBySitePaginated(
  */
 export function computeDashboardAnalytics(params: {
   periodMonth: string;
-  previousMonth: string | null;
   sites: TxSiteRecord[];
   readings: RawMeterReadingRow[];
   walkaroundCountBySite: Map<string, number>;
-  previousReadings?: RawMeterReadingRow[];
-  previousWalkaroundCountBySite?: Map<string, number>;
   categoryFilter: EquipmentCategoryFilter;
   equipmentKeyFilter: string;
+  includeOutliers?: boolean;
 }): DashboardAnalyticsResult {
   const {
     periodMonth,
-    previousMonth,
     sites,
     readings,
     walkaroundCountBySite,
-    previousReadings = [],
-    previousWalkaroundCountBySite = new Map(),
     categoryFilter,
     equipmentKeyFilter,
+    includeOutliers = false,
   } = params;
 
   const siteMap = new Map<string, TxSiteRecord>();
@@ -400,7 +497,7 @@ export function computeDashboardAnalytics(params: {
 
   // 1. Katalog perangkat & klasifikasi kategori (IRD / ENCODER / OTHER)
   const eqParamsMap = new Map<string, { eqCode: string; deviceModel: string; params: Set<string>; sites: Set<string> }>();
-  for (const r of [...readings, ...previousReadings]) {
+  for (const r of readings) {
     const key = `${r.eq_code}::${r.device_model}`;
     let entry = eqParamsMap.get(key);
     if (!entry) {
@@ -447,7 +544,6 @@ export function computeDashboardAnalytics(params: {
     });
 
   const activeReadings = filterReadings(readings);
-  const activePrevReadings = filterReadings(previousReadings);
 
   // Helper agregasi 1 periode
   const aggregatePeriod = (
@@ -459,10 +555,13 @@ export function computeDashboardAnalytics(params: {
     let cnCount = 0;
     let cnMin: number | null = null;
     let cnMax: number | null = null;
+    const cnValues: number[] = [];
 
     let sqSum = 0;
     let sqCount = 0;
     let sqMin: number | null = null;
+    let sqMax: number | null = null;
+    const sqValues: number[] = [];
 
     let ssSum = 0;
     let ssCount = 0;
@@ -471,14 +570,38 @@ export function computeDashboardAnalytics(params: {
     let totalEncoderAlarm = 0;
     let totalVideoAudioNok = 0;
     let totalBitrateAnomalies = 0;
+    let outlierCount = 0;
+    const outliers: OutlierRecord[] = [];
+
+    // Pre-evaluasi sanity per baris agar konsisten dengan DB maupun data lama sebelum migrasi
+    const resolveSanity = (r: RawMeterReadingRow) => {
+      if (typeof r.is_outlier === 'boolean') {
+        return {
+          isOutlier: r.is_outlier,
+          reason: r.outlier_reason ?? null,
+          effectiveVal: includeOutliers
+            ? r.numeric_value
+            : r.is_outlier
+              ? null
+              : (r.clean_value ?? r.numeric_value),
+        };
+      }
+      const sanity = evaluateMetricSanity(r.parameter_name, r.numeric_value, r.unit);
+      return {
+        isOutlier: sanity.isOutlier,
+        reason: sanity.outlierReason,
+        effectiveVal: includeOutliers ? r.numeric_value : sanity.cleanValue,
+      };
+    };
 
     // Hitung baseline median bitrate per (site_code, eq_code, parameter_name) untuk deteksi drop/lonjakan
     const bitrateSamplesBySeries = new Map<string, number[]>();
     for (const r of rows) {
-      if (r.numeric_value !== null && isBitrateParam(r.parameter_name) && r.numeric_value > 0) {
+      const { effectiveVal } = resolveSanity(r);
+      if (effectiveVal !== null && isBitrateParam(r.parameter_name) && effectiveVal > 0) {
         const sKey = `${r.site_code}::${r.eq_code}::${r.parameter_name}`;
         const arr = bitrateSamplesBySeries.get(sKey) ?? [];
-        arr.push(r.numeric_value);
+        arr.push(effectiveVal);
         bitrateSamplesBySeries.set(sKey, arr);
       }
     }
@@ -560,14 +683,40 @@ export function computeDashboardAnalytics(params: {
       const cat = eqCategoryMap.get(eqKey) ?? 'OTHER';
       const siteInfo = siteMap.get(r.site_code);
       const cityName = siteInfo?.city_name ?? 'Unknown';
-      const val = r.numeric_value;
+      const sanity = resolveSanity(r);
+      const val = sanity.effectiveVal;
       const dateLabel = formatWibDateOnly(r.logged_at);
       const sStat = ensureSiteStat(r.site_code);
+
+      if (sanity.isOutlier) {
+        outlierCount += 1;
+        if (collectDetails) {
+          outliers.push({
+            id: `out-${idx}`,
+            loggedAt: r.logged_at,
+            wibTime: formatWibDateTime(r.logged_at),
+            siteCode: r.site_code,
+            cityName,
+            eqCode: r.eq_code,
+            deviceModel: r.device_model,
+            parameterName: r.parameter_name,
+            rawValue:
+              r.raw_value ??
+              (r.numeric_value !== null ? String(r.numeric_value) : (r.text_value ?? '-')),
+            numericValue: r.numeric_value,
+            reason: sanity.reason ?? 'Nilai di luar rentang wajar parameter',
+          });
+        }
+        if (!includeOutliers) {
+          continue;
+        }
+      }
 
       // 1. C/N (dB)
       if (val !== null && isCnParam(r.parameter_name)) {
         cnSum += val;
         cnCount += 1;
+        cnValues.push(val);
         cnMin = cnMin === null ? val : Math.min(cnMin, val);
         cnMax = cnMax === null ? val : Math.max(cnMax, val);
 
@@ -615,7 +764,9 @@ export function computeDashboardAnalytics(params: {
       if (val !== null && isSignalQualityParam(r.parameter_name)) {
         sqSum += val;
         sqCount += 1;
+        sqValues.push(val);
         sqMin = sqMin === null ? val : Math.min(sqMin, val);
+        sqMax = sqMax === null ? val : Math.max(sqMax, val);
 
         sStat.sqSum += val;
         sStat.sqN += 1;
@@ -832,16 +983,20 @@ export function computeDashboardAnalytics(params: {
     const kpi: AnalyticsKpiSummary = {
       walkaroundLogs: totalWalkarounds,
       cnAvg: cnCount > 0 ? round2(cnSum / cnCount) : null,
+      cnMedian: cnValues.length > 0 ? round2(computeMedian(cnValues)) : null,
       cnMin: cnMin !== null ? round2(cnMin) : null,
       cnMax: cnMax !== null ? round2(cnMax) : null,
       cnSamples: cnCount,
       signalQualityAvg: sqCount > 0 ? round2(sqSum / sqCount) : null,
+      signalQualityMedian: sqValues.length > 0 ? round2(computeMedian(sqValues)) : null,
       signalQualityMin: sqMin !== null ? round2(sqMin) : null,
+      signalQualityMax: sqMax !== null ? round2(sqMax) : null,
       signalStrengthAvg: ssCount > 0 ? round2(ssSum / ssCount) : null,
       totalUnlock,
       totalEncoderAlarm,
       totalVideoAudioNok,
       totalBitrateAnomalies,
+      outlierCount,
     };
 
     const irdTrend: IrdTrendPoint[] = Array.from(irdBucket.values())
@@ -879,6 +1034,7 @@ export function computeDashboardAnalytics(params: {
       }));
 
     anomalies.sort((a, b) => b.loggedAt.localeCompare(a.loggedAt));
+    outliers.sort((a, b) => b.loggedAt.localeCompare(a.loggedAt));
 
     // Rekomendasi teknis otomatis per site
     const relevantSiteCodes = Array.from(
@@ -993,28 +1149,23 @@ export function computeDashboardAnalytics(params: {
       bitrateSeriesKeys,
       encoderEventTrend,
       anomalies,
+      outliers,
       siteRecommendations,
     };
   };
 
   const currentAgg = aggregatePeriod(activeReadings, walkaroundCountBySite, true);
-  const hasPreviousMonthData =
-    activePrevReadings.length > 0 || previousWalkaroundCountBySite.size > 0;
-  const previousAgg = hasPreviousMonthData
-    ? aggregatePeriod(activePrevReadings, previousWalkaroundCountBySite, false)
-    : null;
 
   return {
     periodMonth,
-    previousMonth,
-    hasPreviousMonthData,
+    includeOutliers,
     kpi: currentAgg.kpi,
-    previousKpi: previousAgg?.kpi ?? null,
     irdTrend: currentAgg.irdTrend,
     encoderBitrateTrend: currentAgg.encoderBitrateTrend,
     bitrateSeriesKeys: currentAgg.bitrateSeriesKeys,
     encoderEventTrend: currentAgg.encoderEventTrend,
     anomalies: currentAgg.anomalies,
+    outliers: currentAgg.outliers,
     siteRecommendations: currentAgg.siteRecommendations,
     equipmentOptions,
     totalReadingsLoaded: activeReadings.length,

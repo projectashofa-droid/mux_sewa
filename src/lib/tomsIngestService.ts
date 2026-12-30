@@ -20,6 +20,8 @@ export interface FileProcessResult {
   status: 'completed' | 'empty' | 'failed';
   totalRows: number;
   totalReadings: number;
+  outlierCount: number;
+  sourceFileHash: string | null;
   equipmentBlocks: EquipmentBlock[];
   warnings: string[];
   errorMessage: string | null;
@@ -46,6 +48,8 @@ export interface StoredBatchSummary {
   error_message: string | null;
   uploaded_at: string;
   processed_at: string | null;
+  source_file_hash?: string | null;
+  outlier_count?: number;
 }
 
 export interface UploadProgressEvent {
@@ -116,6 +120,25 @@ async function resolvePeriodMonthForUpload(
   return quickParsed.periodMonth;
 }
 
+async function computeSha256Hex(buffer: ArrayBuffer): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const hashBuf = await crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return '';
+}
+
+function isMissingColumnError(error: { message?: string; code?: string } | null): boolean {
+  if (!error) return false;
+  return (
+    error.code === '42703' ||
+    error.code === 'PGRST204' ||
+    /column .* does not exist|Could not find the '.*' column/i.test(error.message ?? '')
+  );
+}
+
 /**
  * Helper inti: melakukan upsert tx_sites, upload_batches ('processing' -> 'completed'|'empty'),
  * walkaround_logs, dan meter_readings secara transaksional/idempoten per chunk.
@@ -126,12 +149,14 @@ async function ingestParsedLogsheetToDb(
   storageBucket: string,
   storagePath: string,
   safeFileName: string,
+  sourceFileHash: string,
   report: (stage: UploadProgressEvent['stage'], detail: string) => void
 ): Promise<{
   batchId: string;
   finalStatus: 'completed' | 'empty';
   upsertedRows: number;
   upsertedReadings: number;
+  outlierCount: number;
 }> {
   // 1. Upsert tx_sites
   report('upserting_db', `Upsert master site ${parsed.siteCode} (${parsed.cityName})...`);
@@ -148,31 +173,45 @@ async function ingestParsedLogsheetToDb(
     throw new Error(`[tx_sites.upsert] ${formatSupabaseError(siteError)}`);
   }
 
-  // 2. Upsert upload_batches dengan status awal 'processing'
-  const { data: batchRow, error: batchError } = await supabase
+  // 2. Upsert upload_batches dengan status awal 'processing' (+ source_file_hash & outlier_count)
+  const batchBasePayload = {
+    site_code: parsed.siteCode,
+    period_month: parsed.periodMonth,
+    period_start: parsed.periodStart,
+    period_end: parsed.periodEnd,
+    file_name: safeFileName,
+    storage_bucket: storageBucket,
+    storage_path: storagePath,
+    status: 'processing',
+    total_rows: 0,
+    total_readings: 0,
+    equipment_count: parsed.equipmentBlocks.length,
+    equipment_catalog: parsed.equipmentBlocks,
+    warnings: parsed.warnings,
+    error_message: null,
+    processed_at: null,
+  };
+
+  let batchRes = await supabase
     .from('upload_batches')
     .upsert(
-      {
-        site_code: parsed.siteCode,
-        period_month: parsed.periodMonth,
-        period_start: parsed.periodStart,
-        period_end: parsed.periodEnd,
-        file_name: safeFileName,
-        storage_bucket: storageBucket,
-        storage_path: storagePath,
-        status: 'processing',
-        total_rows: 0,
-        total_readings: 0,
-        equipment_count: parsed.equipmentBlocks.length,
-        equipment_catalog: parsed.equipmentBlocks,
-        warnings: parsed.warnings,
-        error_message: null,
-        processed_at: null,
-      },
+      { ...batchBasePayload, source_file_hash: sourceFileHash || null, outlier_count: parsed.outlierCount },
       { onConflict: 'storage_path' }
     )
     .select('id')
     .single();
+
+  let hasFreshnessCols = true;
+  if (isMissingColumnError(batchRes.error)) {
+    hasFreshnessCols = false;
+    batchRes = await supabase
+      .from('upload_batches')
+      .upsert(batchBasePayload, { onConflict: 'storage_path' })
+      .select('id')
+      .single();
+  }
+
+  const { data: batchRow, error: batchError } = batchRes;
 
   if (batchError || !batchRow) {
     throw new Error(
@@ -195,6 +234,29 @@ async function ingestParsedLogsheetToDb(
         uniqueLogsByEpoch.set(`${log.siteCode}::${tsMs}`, log);
       }
       const dedupedLogs = Array.from(uniqueLogsByEpoch.values());
+
+      // Idempotency: hapus walkaround_logs & meter_readings lama pada rentang tanggal/bulan yang sama
+      // agar re-upload file periode yang sama tidak menyisakan baris duplikat/usang
+      report(
+        'upserting_db',
+        `Sinkronisasi idempotent ${parsed.siteCode} (${parsed.periodStart ?? parsed.periodMonth} s/d ${parsed.periodEnd ?? parsed.periodMonth})...`
+      );
+      if (parsed.periodStart && parsed.periodEnd) {
+        const rangeStartIso = `${parsed.periodStart}T00:00:00+07:00`;
+        const rangeEndIso = `${parsed.periodEnd}T23:59:59+07:00`;
+        await supabase
+          .from('meter_readings')
+          .delete()
+          .eq('site_code', parsed.siteCode)
+          .gte('logged_at', rangeStartIso)
+          .lte('logged_at', rangeEndIso);
+        await supabase
+          .from('walkaround_logs')
+          .delete()
+          .eq('site_code', parsed.siteCode)
+          .gte('logged_at', rangeStartIso)
+          .lte('logged_at', rangeEndIso);
+      }
 
       const logIdByKey = new Map<string, string>();
       const walkaroundChunks = chunkArray(dedupedLogs, 250);
@@ -270,6 +332,9 @@ async function ingestParsedLogsheetToDb(
             parameter_name: string;
             unit: string | null;
             numeric_value: number | null;
+            clean_value: number | null;
+            is_outlier: boolean;
+            outlier_reason: string | null;
             text_value: string | null;
             raw_value: string;
           }
@@ -293,6 +358,9 @@ async function ingestParsedLogsheetToDb(
             parameter_name: reading.parameterName,
             unit: reading.unit,
             numeric_value: reading.numericValue,
+            clean_value: reading.cleanValue,
+            is_outlier: reading.isOutlier,
+            outlier_reason: reading.outlierReason,
             text_value: reading.textValue,
             raw_value: reading.rawValue,
           });
@@ -300,6 +368,7 @@ async function ingestParsedLogsheetToDb(
 
         const readingPayloads = Array.from(dedupedReadingsMap.values());
         const readingChunks = chunkArray(readingPayloads, 300);
+        let hasOutlierCols = hasFreshnessCols;
 
         for (let i = 0; i < readingChunks.length; i++) {
           const chunk = readingChunks[i];
@@ -309,9 +378,27 @@ async function ingestParsedLogsheetToDb(
           );
 
           await withRetry(async () => {
+            const payloadToSend = hasOutlierCols
+              ? chunk
+              : chunk.map(({ clean_value: _c, is_outlier: _o, outlier_reason: _r, ...rest }) => rest);
             const { error } = await supabase
               .from('meter_readings')
-              .upsert(chunk, { onConflict: 'site_code,logged_at,eq_code,parameter_name' });
+              .upsert(payloadToSend, { onConflict: 'site_code,logged_at,eq_code,parameter_name' });
+            if (isMissingColumnError(error) && hasOutlierCols) {
+              hasOutlierCols = false;
+              const fallback = chunk.map(
+                ({ clean_value: _c, is_outlier: _o, outlier_reason: _r, ...rest }) => rest
+              );
+              const { error: fbErr } = await supabase
+                .from('meter_readings')
+                .upsert(fallback, { onConflict: 'site_code,logged_at,eq_code,parameter_name' });
+              if (fbErr) {
+                throw new Error(
+                  `[meter_readings.upsert chunk ${i + 1}/${readingChunks.length}] ${formatSupabaseError(fbErr)}`
+                );
+              }
+              return;
+            }
             if (error) {
               throw new Error(
                 `[meter_readings.upsert chunk ${i + 1}/${readingChunks.length}] ${formatSupabaseError(error)}`
@@ -325,29 +412,35 @@ async function ingestParsedLogsheetToDb(
 
     // 5. Finalisasi status batch di upload_batches menjadi 'completed' atau 'empty'
     const finalStatus: 'completed' | 'empty' = upsertedRows === 0 ? 'empty' : 'completed';
+    const finalizeBase = {
+      site_code: parsed.siteCode,
+      period_month: parsed.periodMonth,
+      period_start: parsed.periodStart,
+      period_end: parsed.periodEnd,
+      status: finalStatus,
+      total_rows: upsertedRows,
+      total_readings: upsertedReadings,
+      equipment_count: parsed.equipmentBlocks.length,
+      equipment_catalog: parsed.equipmentBlocks,
+      warnings: parsed.warnings,
+      error_message: null,
+      uploaded_at: new Date().toISOString(),
+      processed_at: new Date().toISOString(),
+    };
     const { error: finalizeError } = await supabase
       .from('upload_batches')
-      .update({
-        site_code: parsed.siteCode,
-        period_month: parsed.periodMonth,
-        period_start: parsed.periodStart,
-        period_end: parsed.periodEnd,
-        status: finalStatus,
-        total_rows: upsertedRows,
-        total_readings: upsertedReadings,
-        equipment_count: parsed.equipmentBlocks.length,
-        equipment_catalog: parsed.equipmentBlocks,
-        warnings: parsed.warnings,
-        error_message: null,
-        processed_at: new Date().toISOString(),
-      })
+      .update(
+        hasFreshnessCols
+          ? { ...finalizeBase, source_file_hash: sourceFileHash || null, outlier_count: parsed.outlierCount }
+          : finalizeBase
+      )
       .eq('id', batchId);
 
     if (finalizeError) {
       throw new Error(`[upload_batches.finalize] ${formatSupabaseError(finalizeError)}`);
     }
 
-    return { batchId, finalStatus, upsertedRows, upsertedReadings };
+    return { batchId, finalStatus, upsertedRows, upsertedReadings, outlierCount: parsed.outlierCount };
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
     await supabase
@@ -419,19 +512,21 @@ export async function uploadAndProcessTomsFile(
       );
     }
 
-    // 3. Parse Excel buffer
-    report('parsing', 'Mengekstrak metadata TX, blok EQ-..., timestamp WIB & nilai angka...');
+    // 3. Parse Excel buffer + hitung SHA-256 hash
+    report('parsing', 'Mengekstrak metadata TX, blok EQ-..., validasi outlier & hash file...');
     const arrayBuffer = await downloadedBlob.arrayBuffer();
+    const sourceFileHash = await computeSha256Hex(arrayBuffer);
     parsed = parseTomsLogsheetBuffer(arrayBuffer, safeFileName);
 
     // 4. Upsert ke PostgreSQL & finalisasi status batch
-    const { batchId, finalStatus, upsertedRows, upsertedReadings } =
+    const { batchId, finalStatus, upsertedRows, upsertedReadings, outlierCount } =
       await ingestParsedLogsheetToDb(
         supabase,
         parsed,
         TOMS_STORAGE_BUCKET,
         storagePath,
         safeFileName,
+        sourceFileHash,
         report
       );
 
@@ -450,6 +545,8 @@ export async function uploadAndProcessTomsFile(
       status: finalStatus,
       totalRows: upsertedRows,
       totalReadings: upsertedReadings,
+      outlierCount,
+      sourceFileHash: sourceFileHash || null,
       equipmentBlocks: parsed.equipmentBlocks,
       warnings: parsed.warnings,
       errorMessage: null,
@@ -473,6 +570,8 @@ export async function uploadAndProcessTomsFile(
       status: 'failed',
       totalRows: parsed?.totalRows ?? 0,
       totalReadings: parsed?.totalReadings ?? 0,
+      outlierCount: parsed?.outlierCount ?? 0,
+      sourceFileHash: null,
       equipmentBlocks: parsed?.equipmentBlocks ?? [],
       warnings: parsed?.warnings ?? [],
       errorMessage,
@@ -530,16 +629,19 @@ export async function reprocessBatchFromStorage(
 
     report('parsing', `Mem-parse ulang ${fileName}...`);
     const arrayBuffer = await downloadedBlob.arrayBuffer();
+    const sourceFileHash = await computeSha256Hex(arrayBuffer);
     parsed = parseTomsLogsheetBuffer(arrayBuffer, fileName);
 
-    const { finalStatus, upsertedRows, upsertedReadings } = await ingestParsedLogsheetToDb(
-      supabase,
-      parsed,
-      bucket,
-      storagePath,
-      fileName,
-      report
-    );
+    const { finalStatus, upsertedRows, upsertedReadings, outlierCount } =
+      await ingestParsedLogsheetToDb(
+        supabase,
+        parsed,
+        bucket,
+        storagePath,
+        fileName,
+        sourceFileHash,
+        report
+      );
 
     report('done', `Re-sync selesai (${finalStatus})`);
 
@@ -556,6 +658,8 @@ export async function reprocessBatchFromStorage(
       status: finalStatus,
       totalRows: upsertedRows,
       totalReadings: upsertedReadings,
+      outlierCount,
+      sourceFileHash: sourceFileHash || null,
       equipmentBlocks: parsed.equipmentBlocks,
       warnings: parsed.warnings,
       errorMessage: null,
@@ -578,6 +682,8 @@ export async function reprocessBatchFromStorage(
       status: 'failed',
       totalRows: parsed?.totalRows ?? 0,
       totalReadings: parsed?.totalReadings ?? 0,
+      outlierCount: parsed?.outlierCount ?? 0,
+      sourceFileHash: null,
       equipmentBlocks: parsed?.equipmentBlocks ?? [],
       warnings: parsed?.warnings ?? [],
       errorMessage,

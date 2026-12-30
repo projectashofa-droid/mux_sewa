@@ -3,8 +3,6 @@ import {
   Activity,
   AlertOctagon,
   AlertTriangle,
-  ArrowDownRight,
-  ArrowUpRight,
   CheckCircle2,
   Download,
   FileSpreadsheet,
@@ -33,10 +31,12 @@ import { createSupabaseClient } from '../lib/supabase';
 import {
   computeDashboardAnalytics,
   fetchAnalyticsMetadata,
+  fetchBatchFreshness,
   fetchMeterReadingsPaginated,
   fetchWalkaroundLogsBySitePaginated,
-  getPreviousMonth,
+  formatWibDateTime,
   type EquipmentCategoryFilter,
+  type FreshnessMetadata,
   type RawMeterReadingRow,
   type TxSiteRecord,
 } from '../lib/txAnalyticsService';
@@ -59,42 +59,6 @@ const LINE_COLORS = [
   '#2dd4bf',
 ];
 
-function DeltaBadge({
-  current,
-  previous,
-  prevMonth,
-  suffix = '',
-  lowerIsBetter = false,
-}: {
-  current: number | null;
-  previous: number | null;
-  prevMonth: string | null;
-  suffix?: string;
-  lowerIsBetter?: boolean;
-}) {
-  if (current === null || previous === null || !prevMonth) return null;
-  const diff = Math.round((current - previous) * 100) / 100;
-  if (diff === 0) {
-    return (
-      <span className="mt-1 inline-flex items-center gap-0.5 text-[11px] text-slate-400">
-        Stabil vs {prevMonth}
-      </span>
-    );
-  }
-  const isGood = lowerIsBetter ? diff < 0 : diff > 0;
-  return (
-    <span
-      className={`mt-1 inline-flex items-center gap-0.5 text-[11px] font-medium ${
-        isGood ? 'text-emerald-400' : 'text-rose-400'
-      }`}
-    >
-      {diff > 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
-      {diff > 0 ? `+${diff}` : diff}
-      {suffix} vs {prevMonth}
-    </span>
-  );
-}
-
 export default function TxAnalyticsDashboard({
   supabaseUrl,
   supabaseAnonKey,
@@ -108,13 +72,12 @@ export default function TxAnalyticsDashboard({
   const [selectedSite, setSelectedSite] = useState<string>('ALL');
   const [selectedCategory, setSelectedCategory] = useState<EquipmentCategoryFilter>('ALL');
   const [selectedEquipment, setSelectedEquipment] = useState<string>('ALL');
+  const [includeOutliers, setIncludeOutliers] = useState<boolean>(false);
+  const [showOutlierTable, setShowOutlierTable] = useState<boolean>(false);
+  const [freshness, setFreshness] = useState<FreshnessMetadata | null>(null);
 
   const [readings, setReadings] = useState<RawMeterReadingRow[]>([]);
   const [walkaroundCountBySite, setWalkaroundCountBySite] = useState<Map<string, number>>(
-    new Map()
-  );
-  const [prevReadings, setPrevReadings] = useState<RawMeterReadingRow[]>([]);
-  const [prevWalkaroundCountBySite, setPrevWalkaroundCountBySite] = useState<Map<string, number>>(
     new Map()
   );
 
@@ -167,7 +130,7 @@ export default function TxAnalyticsDashboard({
     return undefined;
   }, [selectedSite, selectedCity, availableSitesForCity]);
 
-  // 2. Load paginated data for selectedMonth & previousMonth
+  // 2. Load paginated data ONLY for selectedMonth (0 request ke bulan sebelumnya)
   const loadPeriodData = useCallback(async () => {
     if (!isConfigured || !selectedMonth) return;
     setIsLoadingData(true);
@@ -176,10 +139,8 @@ export default function TxAnalyticsDashboard({
 
     try {
       const client = createSupabaseClient({ url: supabaseUrl, anonKey: supabaseAnonKey });
-      const prevMonth = getPreviousMonth(selectedMonth);
-      const hasPrevInDb = Boolean(prevMonth && months.includes(prevMonth));
 
-      const [curReadings, curWalkarounds] = await Promise.all([
+      const [curReadings, curWalkarounds, curFreshness] = await Promise.all([
         fetchMeterReadingsPaginated(client, {
           periodMonth: selectedMonth,
           siteCodes: targetSiteCodes,
@@ -190,36 +151,22 @@ export default function TxAnalyticsDashboard({
           periodMonth: selectedMonth,
           siteCodes: targetSiteCodes,
         }),
+        fetchBatchFreshness(client, {
+          periodMonth: selectedMonth,
+          siteCodes: targetSiteCodes,
+        }),
       ]);
 
       setReadings(curReadings);
       setWalkaroundCountBySite(curWalkarounds);
-
-      if (hasPrevInDb && prevMonth) {
-        setLoadingStatus(`Memuat pembanding bulan sebelumnya (${prevMonth})...`);
-        const [pReadings, pWalkarounds] = await Promise.all([
-          fetchMeterReadingsPaginated(client, {
-            periodMonth: prevMonth,
-            siteCodes: targetSiteCodes,
-          }),
-          fetchWalkaroundLogsBySitePaginated(client, {
-            periodMonth: prevMonth,
-            siteCodes: targetSiteCodes,
-          }),
-        ]);
-        setPrevReadings(pReadings);
-        setPrevWalkaroundCountBySite(pWalkarounds);
-      } else {
-        setPrevReadings([]);
-        setPrevWalkaroundCountBySite(new Map());
-      }
+      setFreshness(curFreshness);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setIsLoadingData(false);
       setLoadingStatus('');
     }
-  }, [isConfigured, selectedMonth, supabaseUrl, supabaseAnonKey, targetSiteCodes, months]);
+  }, [isConfigured, selectedMonth, supabaseUrl, supabaseAnonKey, targetSiteCodes]);
 
   useEffect(() => {
     void loadPeriodData();
@@ -230,34 +177,25 @@ export default function TxAnalyticsDashboard({
     setAnomalyPage(1);
   }, [selectedMonth, selectedCity, selectedSite, selectedCategory, selectedEquipment, anomalyTypeFilter]);
 
-  const previousMonth = useMemo(
-    () => (selectedMonth ? getPreviousMonth(selectedMonth) : null),
-    [selectedMonth]
-  );
-
-  // 3. Compute Analytics
+  // 3. Compute Analytics (single active period only)
   const analytics = useMemo(() => {
     return computeDashboardAnalytics({
       periodMonth: selectedMonth || '-',
-      previousMonth,
       sites,
       readings,
       walkaroundCountBySite,
-      previousReadings: prevReadings,
-      previousWalkaroundCountBySite: prevWalkaroundCountBySite,
       categoryFilter: selectedCategory,
       equipmentKeyFilter: selectedEquipment,
+      includeOutliers,
     });
   }, [
     selectedMonth,
-    previousMonth,
     sites,
     readings,
     walkaroundCountBySite,
-    prevReadings,
-    prevWalkaroundCountBySite,
     selectedCategory,
     selectedEquipment,
+    includeOutliers,
   ]);
 
   const filteredEquipmentOptions = useMemo(() => {
@@ -283,6 +221,14 @@ export default function TxAnalyticsDashboard({
     );
   }, [selectedEquipment, analytics.equipmentOptions]);
 
+  const effectiveFreshness = useMemo<FreshnessMetadata | null>(() => {
+    if (!freshness) return null;
+    return {
+      ...freshness,
+      outlierCount: Math.max(freshness.outlierCount, analytics.kpi.outlierCount),
+    };
+  }, [freshness, analytics.kpi.outlierCount]);
+
   const handleExportPdf = () => {
     exportAnalyticsToPdf(analytics, {
       periodMonth: selectedMonth || '-',
@@ -290,6 +236,8 @@ export default function TxAnalyticsDashboard({
       siteCode: selectedSite === 'ALL' ? 'ALL' : selectedSite,
       category: selectedCategory,
       equipmentLabel: selectedEquipmentLabel,
+      freshness: effectiveFreshness,
+      includeOutliers,
     });
   };
 
@@ -302,6 +250,8 @@ export default function TxAnalyticsDashboard({
         siteCode: selectedSite === 'ALL' ? 'ALL' : selectedSite,
         category: selectedCategory,
         equipmentLabel: selectedEquipmentLabel,
+        freshness: effectiveFreshness,
+        includeOutliers,
       });
     } finally {
       setIsExportingPptx(false);
@@ -323,7 +273,7 @@ export default function TxAnalyticsDashboard({
     );
   }
 
-  const { kpi, previousKpi } = analytics;
+  const { kpi } = analytics;
 
   return (
     <div className="space-y-6">
@@ -341,15 +291,27 @@ export default function TxAnalyticsDashboard({
                 {analytics.totalReadingsLoaded.toLocaleString('id-ID')}
               </span>{' '}
               meter readings
-              {analytics.hasPreviousMonthData && previousMonth && (
-                <span className="ml-2 rounded bg-indigo-500/15 px-2 py-0.5 text-[11px] text-indigo-300">
-                  Pembanding MoM: {previousMonth}
-                </span>
-              )}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <label
+              className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 transition hover:border-amber-500/40"
+              title="Secara default KPI & grafik memakai clean_value (tanpa outlier). Aktifkan untuk audit nilai mentah."
+            >
+              <input
+                type="checkbox"
+                checked={includeOutliers}
+                onChange={(e) => setIncludeOutliers(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500"
+              />
+              <span>Include Outlier</span>
+              {analytics.outliers.length > 0 && (
+                <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                  {analytics.outliers.length}
+                </span>
+              )}
+            </label>
             <button
               type="button"
               disabled={isLoadingData || isLoadingMeta}
@@ -500,7 +462,126 @@ export default function TxAnalyticsDashboard({
             {errorMsg}
           </div>
         )}
+
+        {/* Freshness & Source Metadata Strip */}
+        {effectiveFreshness && (
+          <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-slate-800 bg-slate-950/70 px-3.5 py-2 text-[11px] text-slate-400">
+            <span>
+              Last Uploaded:{' '}
+              <strong className="text-slate-200">
+                {effectiveFreshness.lastUploadedAt
+                  ? `${formatWibDateTime(effectiveFreshness.lastUploadedAt)} WIB`
+                  : '-'}
+              </strong>
+            </span>
+            <span>&bull;</span>
+            <span className="truncate">
+              Source:{' '}
+              <strong className="font-mono text-slate-200">
+                {effectiveFreshness.sourceFilename ?? '-'}
+              </strong>
+            </span>
+            <span>&bull;</span>
+            <span>
+              Rows:{' '}
+              <strong className="text-indigo-300">
+                {effectiveFreshness.rowCount.toLocaleString('id-ID')}
+              </strong>
+            </span>
+            <span>&bull;</span>
+            <span>
+              Outliers:{' '}
+              <strong
+                className={
+                  analytics.outliers.length > 0 ? 'text-amber-300' : 'text-emerald-300'
+                }
+              >
+                {analytics.outliers.length.toLocaleString('id-ID')}
+              </strong>{' '}
+              ({includeOutliers ? 'termasuk di KPI' : 'dikecualikan dari KPI'})
+            </span>
+          </div>
+        )}
       </section>
+
+      {/* Outlier & Sanity Guard Banner */}
+      {analytics.outliers.length > 0 && (
+        <section className="rounded-2xl border border-amber-500/35 bg-amber-500/5 p-4 shadow-lg">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <div className="text-xs">
+                <p className="font-semibold text-amber-200">
+                  Outlier &amp; Sanity Guard: {analytics.outliers.length.toLocaleString('id-ID')}{' '}
+                  pembacaan di luar rentang wajar terdeteksi (mis. C/N di luar 0–45 dB)
+                </p>
+                <p className="mt-0.5 text-[11px] text-amber-300/80">
+                  {includeOutliers
+                    ? 'Mode Audit aktif: nilai outlier sedang disertakan dalam rata-rata KPI & grafik tren.'
+                    : 'KPI rata-rata, median, min/max, dan grafik tren menggunakan clean_value (outlier dikecualikan otomatis).'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowOutlierTable((v) => !v)}
+              className="rounded-lg border border-amber-500/30 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25"
+            >
+              {showOutlierTable ? 'Sembunyikan Daftar Outlier' : 'Lihat Daftar Outlier'}
+            </button>
+          </div>
+
+          {showOutlierTable && (
+            <div className="mt-3 overflow-x-auto rounded-xl border border-amber-500/20">
+              <table className="min-w-full divide-y divide-slate-800 text-left text-xs">
+                <thead className="bg-slate-950/90 text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2 font-medium">Waktu (WIB)</th>
+                    <th className="px-3 py-2 font-medium">Site</th>
+                    <th className="px-3 py-2 font-medium">Perangkat</th>
+                    <th className="px-3 py-2 font-medium">Parameter</th>
+                    <th className="px-3 py-2 font-medium">Nilai Asli</th>
+                    <th className="px-3 py-2 font-medium">Alasan Sanity Guard</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 bg-slate-950/60">
+                  {analytics.outliers.slice(0, 50).map((o) => (
+                    <tr key={o.id} className="hover:bg-slate-900/60">
+                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-slate-300">
+                        {o.wibTime}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2">
+                        <span className="font-mono font-semibold text-indigo-300">
+                          {o.siteCode}
+                        </span>
+                        <span className="ml-1.5 text-slate-400">{o.cityName}</span>
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-slate-300">
+                        <span className="font-mono text-slate-200">{o.eqCode}</span>
+                        {o.deviceModel && (
+                          <span className="ml-1 text-[11px] text-slate-400">· {o.deviceModel}</span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-slate-300">
+                        {o.parameterName}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 font-mono font-semibold text-amber-300">
+                        {o.rawValue}
+                      </td>
+                      <td className="px-3 py-2 text-[11px] text-slate-400">{o.reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {analytics.outliers.length > 50 && (
+                <p className="bg-slate-950/80 px-3 py-1.5 text-[11px] text-slate-400">
+                  Menampilkan 50 outlier terbaru dari {analytics.outliers.length.toLocaleString('id-ID')} total outlier.
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* KPI Cards */}
       <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
@@ -509,11 +590,6 @@ export default function TxAnalyticsDashboard({
           <p className="mt-1.5 text-2xl font-bold text-white">
             {kpi.walkaroundLogs.toLocaleString('id-ID')}
           </p>
-          <DeltaBadge
-            current={kpi.walkaroundLogs}
-            previous={previousKpi?.walkaroundLogs ?? null}
-            prevMonth={previousMonth}
-          />
         </div>
 
         <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-4">
@@ -522,15 +598,10 @@ export default function TxAnalyticsDashboard({
             {kpi.cnAvg !== null ? `${kpi.cnAvg} dB` : '-'}
           </p>
           <p className="mt-0.5 text-[10px] text-slate-400">
-            Min: {kpi.cnMin !== null ? `${kpi.cnMin}` : '-'} &bull; Max:{' '}
+            Med: {kpi.cnMedian !== null ? `${kpi.cnMedian}` : '-'} &bull; Min:{' '}
+            {kpi.cnMin !== null ? `${kpi.cnMin}` : '-'} &bull; Max:{' '}
             {kpi.cnMax !== null ? `${kpi.cnMax}` : '-'}
           </p>
-          <DeltaBadge
-            current={kpi.cnAvg}
-            previous={previousKpi?.cnAvg ?? null}
-            prevMonth={previousMonth}
-            suffix=" dB"
-          />
         </div>
 
         <div className="rounded-xl border border-sky-500/25 bg-sky-500/5 p-4">
@@ -539,14 +610,10 @@ export default function TxAnalyticsDashboard({
             {kpi.signalQualityAvg !== null ? `${kpi.signalQualityAvg}%` : '-'}
           </p>
           <p className="mt-0.5 text-[10px] text-slate-400">
-            Min: {kpi.signalQualityMin !== null ? `${kpi.signalQualityMin}%` : '-'}
+            Med: {kpi.signalQualityMedian !== null ? `${kpi.signalQualityMedian}%` : '-'} &bull;
+            Min: {kpi.signalQualityMin !== null ? `${kpi.signalQualityMin}%` : '-'} &bull; Max:{' '}
+            {kpi.signalQualityMax !== null ? `${kpi.signalQualityMax}%` : '-'}
           </p>
-          <DeltaBadge
-            current={kpi.signalQualityAvg}
-            previous={previousKpi?.signalQualityAvg ?? null}
-            prevMonth={previousMonth}
-            suffix="%"
-          />
         </div>
 
         <div className="rounded-xl border border-amber-500/25 bg-amber-500/5 p-4">
@@ -554,12 +621,6 @@ export default function TxAnalyticsDashboard({
           <p className="mt-1.5 text-2xl font-bold text-amber-300">
             {kpi.totalUnlock.toLocaleString('id-ID')}
           </p>
-          <DeltaBadge
-            current={kpi.totalUnlock}
-            previous={previousKpi?.totalUnlock ?? null}
-            prevMonth={previousMonth}
-            lowerIsBetter
-          />
         </div>
 
         <div className="rounded-xl border border-rose-500/25 bg-rose-500/5 p-4">
@@ -567,12 +628,6 @@ export default function TxAnalyticsDashboard({
           <p className="mt-1.5 text-2xl font-bold text-rose-300">
             {kpi.totalEncoderAlarm.toLocaleString('id-ID')}
           </p>
-          <DeltaBadge
-            current={kpi.totalEncoderAlarm}
-            previous={previousKpi?.totalEncoderAlarm ?? null}
-            prevMonth={previousMonth}
-            lowerIsBetter
-          />
         </div>
 
         <div className="rounded-xl border border-rose-500/25 bg-rose-500/5 p-4">
@@ -580,12 +635,6 @@ export default function TxAnalyticsDashboard({
           <p className="mt-1.5 text-2xl font-bold text-rose-300">
             {kpi.totalVideoAudioNok.toLocaleString('id-ID')}
           </p>
-          <DeltaBadge
-            current={kpi.totalVideoAudioNok}
-            previous={previousKpi?.totalVideoAudioNok ?? null}
-            prevMonth={previousMonth}
-            lowerIsBetter
-          />
         </div>
 
         <div className="rounded-xl border border-purple-500/25 bg-purple-500/5 p-4">
@@ -593,12 +642,6 @@ export default function TxAnalyticsDashboard({
           <p className="mt-1.5 text-2xl font-bold text-purple-300">
             {kpi.totalBitrateAnomalies.toLocaleString('id-ID')}
           </p>
-          <DeltaBadge
-            current={kpi.totalBitrateAnomalies}
-            previous={previousKpi?.totalBitrateAnomalies ?? null}
-            prevMonth={previousMonth}
-            lowerIsBetter
-          />
         </div>
       </section>
 

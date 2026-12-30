@@ -3,6 +3,7 @@ import * as XLSX from 'xlsx';
 import {
   classifyTomsEquipmentType,
   ENCODER_COLUMN_COUNT,
+  evaluateMetricSanity,
   IRD_COLUMN_COUNT,
   normalizeNumericValue,
   normalizeWibTimestamp,
@@ -292,5 +293,35 @@ describe('parseTomsLogsheetBuffer', () => {
       (r) => r.eqCode === 'EQ-BDL-IRD1' && r.parameterName === 'Signal Quality (%)'
     );
     expect(sq?.numericValue).toBe(73);
+  });
+
+  it('flags C/N outside 0-45 dB as outlier while preserving rawValue and setting cleanValue=null', () => {
+    expect(evaluateMetricSanity('C/N (dB)', 14.5, 'dB')).toEqual({
+      cleanValue: 14.5,
+      isOutlier: false,
+      outlierReason: null,
+    });
+    const highCn = evaluateMetricSanity('C/N (dB)', 1825, 'dB');
+    expect(highCn.isOutlier).toBe(true);
+    expect(highCn.cleanValue).toBeNull();
+    expect(highCn.outlierReason).toMatch(/0.*45/);
+
+    const negCn = evaluateMetricSanity('C/N (dB)', -2, 'dB');
+    expect(negCn.isOutlier).toBe(true);
+    expect(negCn.cleanValue).toBeNull();
+
+    const buf = createWorkbookBuffer([
+      ['TX-BDL-001 · Bandar Lampung'],
+      ['', 'EQ-IRD-001 · Dexing NDS3975C'],
+      ['Waktu (WIB)', 'C/N (dB)'],
+      ['1/11/2026, 08.00.00', '14.2'],
+      ['1/11/2026, 12.00.00', '1825'],
+    ]);
+    const parsed = parseTomsLogsheetBuffer(buf, 'logsheet_TX-BDL-001_2026-11-01_2026-11-25.xlsx');
+    expect(parsed.outlierCount).toBe(1);
+    const outlierRow = parsed.meterReadings.find((r) => r.isOutlier);
+    expect(outlierRow?.rawValue).toBe('1825');
+    expect(outlierRow?.cleanValue).toBeNull();
+    expect(outlierRow?.numericValue).toBe(1825);
   });
 });

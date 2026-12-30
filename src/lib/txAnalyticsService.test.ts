@@ -18,7 +18,7 @@ describe('classifyEquipmentCategory', () => {
 });
 
 describe('computeDashboardAnalytics', () => {
-  it('computes IRD/Encoder KPIs, anomalies, MoM delta, and per-site recommendations', () => {
+  it('computes IRD/Encoder KPIs, anomalies, and per-site recommendations for active period only', () => {
     const sites: TxSiteRecord[] = [
       { site_code: 'TX-PLK-001', city_name: 'Palangkaraya', is_sfn: true },
       { site_code: 'TX-PLK-002', city_name: 'Palangkaraya', is_sfn: false },
@@ -128,28 +128,11 @@ describe('computeDashboardAnalytics', () => {
       },
     ];
 
-    const prevReadings: RawMeterReadingRow[] = [
-      {
-        site_code: 'TX-PLK-001',
-        period_month: '2026-10',
-        logged_at: '2026-10-15T01:00:00Z',
-        eq_code: 'EQ-IRD-01',
-        device_model: 'Sencore MRD',
-        parameter_name: 'C/N (dB)',
-        unit: 'dB',
-        numeric_value: 13.0,
-        text_value: null,
-      },
-    ];
-
     const result = computeDashboardAnalytics({
       periodMonth: '2026-11',
-      previousMonth: '2026-10',
       sites,
       readings,
       walkaroundCountBySite: new Map([['TX-PLK-001', 3]]),
-      previousReadings: prevReadings,
-      previousWalkaroundCountBySite: new Map([['TX-PLK-001', 1]]),
       categoryFilter: 'ALL',
       equipmentKeyFilter: 'ALL',
     });
@@ -163,9 +146,6 @@ describe('computeDashboardAnalytics', () => {
     expect(result.kpi.totalEncoderAlarm).toBe(1);
     expect(result.kpi.totalVideoAudioNok).toBe(1);
     expect(result.kpi.totalBitrateAnomalies).toBe(1);
-
-    expect(result.hasPreviousMonthData).toBe(true);
-    expect(result.previousKpi?.cnAvg).toBe(13);
 
     expect(result.anomalies).toHaveLength(5);
     expect(result.siteRecommendations[0].siteCode).toBe('TX-PLK-001');
@@ -229,7 +209,6 @@ describe('computeDashboardAnalytics', () => {
 
     const res = computeDashboardAnalytics({
       periodMonth: '2026-11',
-      previousMonth: '2026-10',
       sites,
       readings,
       walkaroundCountBySite: new Map([
@@ -245,5 +224,92 @@ describe('computeDashboardAnalytics', () => {
 
     expect(bdl?.healthStatus).toBe('warning');
     expect(ptk?.healthStatus).toBe('normal');
+  });
+
+  it('excludes C/N outliers (>45 dB) from KPI avg/median/min/max by default and includes them when includeOutliers=true', () => {
+    const sites: TxSiteRecord[] = [
+      { site_code: 'TX-BDL-001', city_name: 'Bandar Lampung', is_sfn: true },
+    ];
+    const readings: RawMeterReadingRow[] = [
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-01T01:00:00Z',
+        eq_code: 'EQ-IRD-01',
+        device_model: 'Dexing NDS3975C',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        raw_value: '12',
+        numeric_value: 12,
+        text_value: null,
+      },
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-01T07:00:00Z',
+        eq_code: 'EQ-IRD-01',
+        device_model: 'Dexing NDS3975C',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        raw_value: '14',
+        numeric_value: 14,
+        text_value: null,
+      },
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-01T13:00:00Z',
+        eq_code: 'EQ-IRD-01',
+        device_model: 'Dexing NDS3975C',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        raw_value: '16',
+        numeric_value: 16,
+        text_value: null,
+      },
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-01T19:00:00Z',
+        eq_code: 'EQ-IRD-01',
+        device_model: 'Dexing NDS3975C',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        raw_value: '1825',
+        numeric_value: 1825, // Outlier > 45 dB
+        text_value: null,
+      },
+    ];
+
+    const cleanRes = computeDashboardAnalytics({
+      periodMonth: '2026-11',
+      sites,
+      readings,
+      walkaroundCountBySite: new Map([['TX-BDL-001', 4]]),
+      categoryFilter: 'ALL',
+      equipmentKeyFilter: 'ALL',
+      includeOutliers: false,
+    });
+
+    expect(cleanRes.outliers).toHaveLength(1);
+    expect(cleanRes.kpi.outlierCount).toBe(1);
+    expect(cleanRes.kpi.cnAvg).toBe(14);
+    expect(cleanRes.kpi.cnMedian).toBe(14);
+    expect(cleanRes.kpi.cnMin).toBe(12);
+    expect(cleanRes.kpi.cnMax).toBe(16);
+
+    const auditRes = computeDashboardAnalytics({
+      periodMonth: '2026-11',
+      sites,
+      readings,
+      walkaroundCountBySite: new Map([['TX-BDL-001', 4]]),
+      categoryFilter: 'ALL',
+      equipmentKeyFilter: 'ALL',
+      includeOutliers: true,
+    });
+
+    expect(auditRes.outliers).toHaveLength(1);
+    expect(auditRes.kpi.cnMax).toBe(1825);
+    expect(auditRes.kpi.cnAvg).toBeGreaterThan(400);
   });
 });

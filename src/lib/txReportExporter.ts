@@ -1,7 +1,11 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import PptxGenJS from 'pptxgenjs';
-import type { DashboardAnalyticsResult } from './txAnalyticsService';
+import {
+  formatWibDateTime,
+  type DashboardAnalyticsResult,
+  type FreshnessMetadata,
+} from './txAnalyticsService';
 
 export interface ReportFilterContext {
   periodMonth: string;
@@ -9,6 +13,8 @@ export interface ReportFilterContext {
   siteCode: string;
   category: string;
   equipmentLabel: string;
+  freshness?: FreshnessMetadata | null;
+  includeOutliers?: boolean;
 }
 
 /**
@@ -39,13 +45,6 @@ function fmtNum(val: number | null, suffix = ''): string {
   return `${val.toLocaleString('id-ID')}${suffix}`;
 }
 
-function fmtDelta(cur: number | null, prev: number | null, suffix = ''): string {
-  if (cur === null || prev === null) return '-';
-  const diff = Math.round((cur - prev) * 100) / 100;
-  const sign = diff > 0 ? '+' : '';
-  return `${sign}${diff}${suffix}`;
-}
-
 function statusPalette(status: 'normal' | 'warning' | 'critical'): {
   hexBg: string;
   hexText: string;
@@ -68,85 +67,58 @@ export function exportAnalyticsToPdf(
   ctx: ReportFilterContext
 ): void {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
-  const { kpi, previousKpi, previousMonth } = analytics;
+  const { kpi } = analytics;
 
   // Header Banner
   doc.setFillColor(15, 23, 42);
-  doc.rect(0, 0, 297, 25, 'F');
+  doc.rect(0, 0, 297, 30, 'F');
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(15);
-  doc.text('Laporan Analisa Rented Mux (TX) - TOMS', 14, 11);
+  doc.text('Laporan Analisa Rented Mux (TX) - TOMS', 14, 10);
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9);
+  doc.setFontSize(8.5);
   doc.setTextColor(203, 213, 225);
   doc.text(
     sanitizeReportText(
       `Periode: ${ctx.periodMonth} | Kota: ${ctx.cityName} | Site: ${ctx.siteCode} | Kategori: ${ctx.category} | Perangkat: ${ctx.equipmentLabel}`
     ),
     14,
-    19
+    17
   );
+
+  const freshnessText = sanitizeReportText(
+    `Last Uploaded: ${ctx.freshness?.lastUploadedAt ? `${formatWibDateTime(ctx.freshness.lastUploadedAt)} WIB` : '-'} | Source: ${ctx.freshness?.sourceFilename ?? '-'} | Rows: ${ctx.freshness?.rowCount ?? kpi.walkaroundLogs} | Outliers: ${analytics.outliers.length} (${ctx.includeOutliers ? 'Include Outlier' : 'Clean Value'})`
+  );
+  doc.setFontSize(8);
+  doc.setTextColor(148, 163, 184);
+  doc.text(freshnessText, 14, 24);
 
   // 1. Ringkasan KPI
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(11);
-  doc.text('1. Ringkasan KPI Operasional & Pembanding Bulan Sebelumnya', 14, 34);
-
-  const prevHeader =
-    analytics.hasPreviousMonthData && previousMonth
-      ? `Bulan Lalu (${previousMonth})`
-      : 'Bulan Lalu';
+  doc.text('1. Ringkasan KPI Operasional', 14, 38);
 
   autoTable(doc, {
-    startY: 38,
+    startY: 42,
     margin: { left: 14, right: 14 },
-    head: [['Metrik KPI', `Periode ${ctx.periodMonth}`, prevHeader, 'Delta MoM']],
+    head: [['Metrik KPI', `Periode ${ctx.periodMonth}`]],
     body: [
+      ['Walkaround Logs', fmtNum(kpi.walkaroundLogs)],
       [
-        'Walkaround Logs',
-        fmtNum(kpi.walkaroundLogs),
-        previousKpi ? fmtNum(previousKpi.walkaroundLogs) : '-',
-        fmtDelta(kpi.walkaroundLogs, previousKpi?.walkaroundLogs ?? null),
+        'C/N Avg / Median / Min / Max (dB)',
+        `${fmtNum(kpi.cnAvg, ' dB')} / ${fmtNum(kpi.cnMedian, ' dB')} / ${fmtNum(kpi.cnMin, ' dB')} / ${fmtNum(kpi.cnMax, ' dB')}`,
       ],
       [
-        'C/N Rata-rata / Min / Max (dB)',
-        `${fmtNum(kpi.cnAvg, ' dB')} / ${fmtNum(kpi.cnMin, ' dB')} / ${fmtNum(kpi.cnMax, ' dB')}`,
-        previousKpi ? fmtNum(previousKpi.cnAvg, ' dB') : '-',
-        fmtDelta(kpi.cnAvg, previousKpi?.cnAvg ?? null, ' dB'),
+        'Signal Quality Avg / Median / Min / Max (%)',
+        `${fmtNum(kpi.signalQualityAvg, '%')} / ${fmtNum(kpi.signalQualityMedian, '%')} / ${fmtNum(kpi.signalQualityMin, '%')} / ${fmtNum(kpi.signalQualityMax, '%')}`,
       ],
-      [
-        'Signal Quality Rata-rata (%)',
-        fmtNum(kpi.signalQualityAvg, '%'),
-        previousKpi ? fmtNum(previousKpi.signalQualityAvg, '%') : '-',
-        fmtDelta(kpi.signalQualityAvg, previousKpi?.signalQualityAvg ?? null, '%'),
-      ],
-      [
-        'Total Unlock (Input Status = 1)',
-        fmtNum(kpi.totalUnlock),
-        previousKpi ? fmtNum(previousKpi.totalUnlock) : '-',
-        fmtDelta(kpi.totalUnlock, previousKpi?.totalUnlock ?? null),
-      ],
-      [
-        'Total Encoder Alarm (Encoder Status = 2)',
-        fmtNum(kpi.totalEncoderAlarm),
-        previousKpi ? fmtNum(previousKpi.totalEncoderAlarm) : '-',
-        fmtDelta(kpi.totalEncoderAlarm, previousKpi?.totalEncoderAlarm ?? null),
-      ],
-      [
-        'Total Video/Audio NOK (= 2)',
-        fmtNum(kpi.totalVideoAudioNok),
-        previousKpi ? fmtNum(previousKpi.totalVideoAudioNok) : '-',
-        fmtDelta(kpi.totalVideoAudioNok, previousKpi?.totalVideoAudioNok ?? null),
-      ],
-      [
-        'Fluktuasi / Drop Bitrate (>25%)',
-        fmtNum(kpi.totalBitrateAnomalies),
-        previousKpi ? fmtNum(previousKpi.totalBitrateAnomalies) : '-',
-        fmtDelta(kpi.totalBitrateAnomalies, previousKpi?.totalBitrateAnomalies ?? null),
-      ],
+      ['Total Unlock (Input Status = 1)', fmtNum(kpi.totalUnlock)],
+      ['Total Encoder Alarm (Encoder Status = 2)', fmtNum(kpi.totalEncoderAlarm)],
+      ['Total Video/Audio NOK (= 2)', fmtNum(kpi.totalVideoAudioNok)],
+      ['Fluktuasi / Drop Bitrate (>25%)', fmtNum(kpi.totalBitrateAnomalies)],
     ],
     theme: 'grid',
     headStyles: { fillColor: [51, 65, 85], textColor: 255, fontSize: 8.5 },
@@ -273,7 +245,7 @@ export function exportAnalyticsToPdf(
 /**
  * Export laporan analisa TX ke format PowerPoint (.pptx):
  * - Slide 1: Cover
- * - Slide 2: Ringkasan KPI & Delta MoM (kartu visual, tanpa tabel raksasa)
+ * - Slide 2: Ringkasan KPI Operasional (kartu visual, tanpa tabel raksasa)
  * - Slide 3..N: 1 slide padat & rapi per Site/Kota (KPI site + Rekomendasi + Top 5 Anomali)
  */
 export async function exportAnalyticsToPptx(
@@ -285,7 +257,7 @@ export async function exportAnalyticsToPptx(
   pptx.author = 'Analisa Rented Mux (TX)';
   pptx.title = `Analisa Rented Mux ${ctx.periodMonth}`;
 
-  const { kpi, previousKpi, previousMonth } = analytics;
+  const { kpi } = analytics;
 
   // -------------------------------------------------------------------------
   // Slide 1: Cover
@@ -326,6 +298,19 @@ export async function exportAnalyticsToPptx(
       color: '94A3B8',
     }
   );
+  slide1.addText(
+    sanitizeReportText(
+      `Last Uploaded: ${ctx.freshness?.lastUploadedAt ? `${formatWibDateTime(ctx.freshness.lastUploadedAt)} WIB` : '-'}  |  Source: ${ctx.freshness?.sourceFilename ?? '-'}  |  Rows: ${ctx.freshness?.rowCount ?? kpi.walkaroundLogs}  |  Outliers: ${analytics.outliers.length} (${ctx.includeOutliers ? 'Include Outlier' : 'Clean Value'})`
+    ),
+    {
+      x: 0.9,
+      y: 4.35,
+      w: 11.5,
+      h: 0.45,
+      fontSize: 10.5,
+      color: '64748B',
+    }
+  );
 
   // -------------------------------------------------------------------------
   // Slide 2: Ringkasan KPI Operasional (Kartu Visual)
@@ -342,59 +327,48 @@ export async function exportAnalyticsToPptx(
     bold: true,
     color: 'FFFFFF',
   });
-  if (analytics.hasPreviousMonthData && previousMonth) {
-    slide2.addText(`Pembanding MoM: ${previousMonth}`, {
-      x: 9.7,
-      y: 0.25,
-      w: 3.1,
-      h: 0.4,
-      fontSize: 11,
-      color: 'A5B4FC',
-      align: 'right',
-    });
-  }
 
   const kpiCards = [
     {
       title: 'Walkaround Logs',
       value: fmtNum(kpi.walkaroundLogs),
-      sub: `Delta: ${fmtDelta(kpi.walkaroundLogs, previousKpi?.walkaroundLogs ?? null)}`,
+      sub: `Periode ${ctx.periodMonth}`,
       accent: '4F46E5',
     },
     {
       title: 'C/N Rata-rata (dB)',
       value: fmtNum(kpi.cnAvg, ' dB'),
-      sub: `Min ${fmtNum(kpi.cnMin)} / Max ${fmtNum(kpi.cnMax)}`,
+      sub: `Med ${fmtNum(kpi.cnMedian)} | Min ${fmtNum(kpi.cnMin)} / Max ${fmtNum(kpi.cnMax)}`,
       accent: '0284C7',
     },
     {
       title: 'Signal Quality Avg',
       value: fmtNum(kpi.signalQualityAvg, '%'),
-      sub: `Delta: ${fmtDelta(kpi.signalQualityAvg, previousKpi?.signalQualityAvg ?? null, '%')}`,
+      sub: `Med ${fmtNum(kpi.signalQualityMedian, '%')} | Min ${fmtNum(kpi.signalQualityMin, '%')} / Max ${fmtNum(kpi.signalQualityMax, '%')}`,
       accent: '0D9488',
     },
     {
       title: 'Total Unlock (=1)',
       value: fmtNum(kpi.totalUnlock),
-      sub: `Delta: ${fmtDelta(kpi.totalUnlock, previousKpi?.totalUnlock ?? null)}`,
+      sub: 'Input Status = 1',
       accent: kpi.totalUnlock > 0 ? 'D97706' : '059669',
     },
     {
       title: 'Encoder Alarm (=2)',
       value: fmtNum(kpi.totalEncoderAlarm),
-      sub: `Delta: ${fmtDelta(kpi.totalEncoderAlarm, previousKpi?.totalEncoderAlarm ?? null)}`,
+      sub: 'Encoder Status = 2',
       accent: kpi.totalEncoderAlarm > 0 ? 'E11D48' : '059669',
     },
     {
       title: 'Video/Audio NOK (=2)',
       value: fmtNum(kpi.totalVideoAudioNok),
-      sub: `Delta: ${fmtDelta(kpi.totalVideoAudioNok, previousKpi?.totalVideoAudioNok ?? null)}`,
+      sub: 'Video / Audio = 2',
       accent: kpi.totalVideoAudioNok > 0 ? 'E11D48' : '059669',
     },
     {
       title: 'Anomali Bitrate (>25%)',
       value: fmtNum(kpi.totalBitrateAnomalies),
-      sub: `Delta: ${fmtDelta(kpi.totalBitrateAnomalies, previousKpi?.totalBitrateAnomalies ?? null)}`,
+      sub: 'Deviasi >25% vs median',
       accent: kpi.totalBitrateAnomalies > 0 ? '7C3AED' : '059669',
     },
   ];
