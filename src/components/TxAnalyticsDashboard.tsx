@@ -59,6 +59,17 @@ const LINE_COLORS = [
   '#2dd4bf',
 ];
 
+const IRD_UNIT_COLORS = [
+  '#14b8a6', // IRD-1 (teal)
+  '#f97316', // IRD-2 (orange)
+  '#3b82f6', // IRD-3 (blue)
+  '#a855f7', // IRD-4 (purple)
+  '#ec4899', // IRD-5 (pink)
+  '#10b981', // IRD-6 (emerald)
+  '#eab308', // IRD-7 (yellow)
+  '#06b6d4', // IRD-8 (cyan)
+];
+
 export default function TxAnalyticsDashboard({
   supabaseUrl,
   supabaseAnonKey,
@@ -74,6 +85,7 @@ export default function TxAnalyticsDashboard({
   const [selectedEquipment, setSelectedEquipment] = useState<string>('ALL');
   const [includeOutliers, setIncludeOutliers] = useState<boolean>(false);
   const [showOutlierTable, setShowOutlierTable] = useState<boolean>(false);
+  const [irdCnChartMode, setIrdCnChartMode] = useState<'weekly' | 'timestamp'>('weekly');
   const [freshness, setFreshness] = useState<FreshnessMetadata | null>(null);
 
   const [readings, setReadings] = useState<RawMeterReadingRow[]>([]);
@@ -644,6 +656,137 @@ export default function TxAnalyticsDashboard({
           </p>
         </div>
       </section>
+
+      {/* Dedicated Per-IRD C/N Chart (IRD-1, IRD-2, IRD-3, IRD-4...) */}
+      {analytics.irdCnSeries.length > 0 && (
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 shadow-xl">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Radio className="h-4 w-4 text-teal-400" />
+                C/N tiap IRD {irdCnChartMode === 'weekly' ? 'per Minggu (M1–M4)' : 'per Timestamp (WIB)'}{' '}
+                (dB, {includeOutliers ? 'termasuk outlier' : 'bersih'})
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                Terdeteksi{' '}
+                <strong className="text-teal-300">{analytics.irdCnSeries.length} unit IRD</strong>{' '}
+                pada filter aktif ({analytics.irdCnSeries.slice(0, 8).map((s) => s.key).join(', ')}
+                {analytics.irdCnSeries.length > 8 ? `, +${analytics.irdCnSeries.length - 8} lainnya` : ''})
+              </p>
+            </div>
+
+            <div className="flex items-center rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setIrdCnChartMode('weekly')}
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  irdCnChartMode === 'weekly'
+                    ? 'bg-teal-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Per Minggu (M1–M4)
+              </button>
+              <button
+                type="button"
+                onClick={() => setIrdCnChartMode('timestamp')}
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  irdCnChartMode === 'timestamp'
+                    ? 'bg-teal-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Per Timestamp (WIB)
+              </button>
+            </div>
+          </div>
+
+          <div className="h-72 w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart
+                data={
+                  (irdCnChartMode === 'weekly'
+                    ? analytics.irdCnWeeklyTrend
+                    : analytics.irdCnTimestampTrend) as Array<Record<string, string | number | null>>
+                }
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
+                <XAxis
+                  dataKey={irdCnChartMode === 'weekly' ? 'weekLabel' : 'tsLabel'}
+                  stroke="#64748b"
+                  tick={{ fontSize: 11 }}
+                />
+                <YAxis
+                  stroke="#64748b"
+                  tick={{ fontSize: 11 }}
+                  domain={['auto', 'auto']}
+                  tickFormatter={(v: number) => `${v}`}
+                />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: '#0f172a',
+                    borderColor: '#334155',
+                    fontSize: '12px',
+                  }}
+                  formatter={(value, name) => {
+                    const nameStr = String(name ?? '');
+                    const meta = analytics.irdCnSeries.find((s) => s.key === nameStr);
+                    const label = meta?.deviceModel
+                      ? `${nameStr} (${meta.eqCode} · ${meta.deviceModel})`
+                      : nameStr;
+                    return [`${value ?? '-'} dB`, label];
+                  }}
+                />
+                <Legend wrapperStyle={{ fontSize: '11px' }} />
+                {analytics.irdCnSeries.slice(0, 10).map((series, idx) => (
+                  <Line
+                    key={series.key}
+                    type="monotone"
+                    dataKey={series.key}
+                    name={series.key}
+                    stroke={IRD_UNIT_COLORS[idx % IRD_UNIT_COLORS.length]}
+                    strokeWidth={2.2}
+                    dot={irdCnChartMode === 'weekly' ? { r: 4, strokeWidth: 1.5 } : false}
+                    activeDot={{ r: 6 }}
+                    connectNulls
+                  />
+                ))}
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+
+          {/* Per-IRD Summary Pills */}
+          <div className="mt-4 grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            {analytics.irdCnSeries.slice(0, 8).map((series, idx) => (
+              <div
+                key={series.key}
+                className="rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-semibold text-white">
+                    <span
+                      className="inline-block h-2.5 w-2.5 rounded-full"
+                      style={{ backgroundColor: IRD_UNIT_COLORS[idx % IRD_UNIT_COLORS.length] }}
+                    />
+                    {series.key}
+                  </span>
+                  <span className="font-mono text-[11px] font-bold text-teal-300">
+                    {series.cnAvg !== null ? `${series.cnAvg} dB` : '-'}
+                  </span>
+                </div>
+                <p className="mt-1 truncate text-[10px] text-slate-400">
+                  {series.eqCode}
+                  {series.deviceModel ? ` · ${series.deviceModel}` : ''}
+                </p>
+                <p className="mt-0.5 text-[10px] text-slate-500">
+                  Med: {series.cnMedian ?? '-'} &bull; Min: {series.cnMin ?? '-'} &bull; Max:{' '}
+                  {series.cnMax ?? '-'} ({series.samples}x)
+                </p>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Charts Grid */}
       <section className="grid gap-6 lg:grid-cols-2">

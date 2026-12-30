@@ -312,4 +312,86 @@ describe('computeDashboardAnalytics', () => {
     expect(auditRes.kpi.cnMax).toBe(1825);
     expect(auditRes.kpi.cnAvg).toBeGreaterThan(400);
   });
+
+  it('builds dynamic per-IRD C/N weekly series (IRD-1, IRD-2, IRD-3) across M1-M4', () => {
+    const sites: TxSiteRecord[] = [
+      { site_code: 'TX-BDL-001', city_name: 'Bandar Lampung', is_sfn: true },
+    ];
+    const readings: RawMeterReadingRow[] = [
+      // M1 (day 2)
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-02T01:00:00Z',
+        eq_code: 'EQ-IRD-01',
+        device_model: 'Dibsys 3711',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        numeric_value: 18.0,
+        text_value: null,
+      },
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-02T01:00:00Z',
+        eq_code: 'EQ-IRD-02',
+        device_model: 'Dibsys 3711',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        numeric_value: 18.1,
+        text_value: null,
+      },
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-02T01:00:00Z',
+        eq_code: 'EQ-IRD-03',
+        device_model: 'Dexing NDS3975C',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        numeric_value: 18.05,
+        text_value: null,
+      },
+      // M3 (day 16)
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-16T01:00:00Z',
+        eq_code: 'EQ-IRD-01',
+        device_model: 'Dibsys 3711',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        numeric_value: 18.12,
+        text_value: null,
+      },
+      {
+        site_code: 'TX-BDL-001',
+        period_month: '2026-11',
+        logged_at: '2026-11-16T01:00:00Z',
+        eq_code: 'EQ-IRD-02',
+        device_model: 'Dibsys 3711',
+        parameter_name: 'C/N (dB)',
+        unit: 'dB',
+        numeric_value: 18.2,
+        text_value: null,
+      },
+    ];
+
+    const res = computeDashboardAnalytics({
+      periodMonth: '2026-11',
+      sites,
+      readings,
+      walkaroundCountBySite: new Map([['TX-BDL-001', 2]]),
+      categoryFilter: 'ALL',
+      equipmentKeyFilter: 'ALL',
+    });
+
+    expect(res.irdCnSeries.map((s) => s.key)).toEqual(['IRD-1', 'IRD-2', 'IRD-3']);
+    expect(res.irdCnWeeklyTrend.map((w) => w.weekLabel)).toEqual(['M1', 'M3']);
+    expect(res.irdCnWeeklyTrend[0]['IRD-1']).toBe(18);
+    expect(res.irdCnWeeklyTrend[0]['IRD-2']).toBe(18.1);
+    expect(res.irdCnWeeklyTrend[0]['IRD-3']).toBe(18.05);
+    expect(res.irdCnWeeklyTrend[1]['IRD-2']).toBe(18.2);
+    expect(res.irdCnBySite['TX-BDL-001'].series).toHaveLength(3);
+  });
 });

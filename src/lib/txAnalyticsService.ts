@@ -91,6 +91,37 @@ export interface IrdTrendPoint {
   programOut: number | null;
 }
 
+export interface IrdCnSeriesMeta {
+  key: string; // e.g. "IRD-1" (single site) or "TX-BDL-001 IRD-1" (multi site)
+  shortLabel: string; // "IRD-1", "IRD-2", ...
+  eqCode: string;
+  deviceModel: string;
+  siteCode: string;
+  cnAvg: number | null;
+  cnMedian: number | null;
+  cnMin: number | null;
+  cnMax: number | null;
+  samples: number;
+}
+
+export interface IrdCnWeeklyPoint {
+  weekLabel: string; // "M1", "M2", "M3", "M4"
+  weekIndex: number; // 1..4
+  [seriesKey: string]: string | number | null;
+}
+
+export interface IrdCnTimestampPoint {
+  tsLabel: string;
+  loggedAt: string;
+  [seriesKey: string]: string | number | null;
+}
+
+export interface SiteIrdCnChartData {
+  siteCode: string;
+  series: IrdCnSeriesMeta[];
+  weeklyTrend: IrdCnWeeklyPoint[];
+}
+
 export interface EncoderBitratePoint {
   tsLabel: string;
   loggedAt: string;
@@ -148,6 +179,10 @@ export interface DashboardAnalyticsResult {
   includeOutliers: boolean;
   kpi: AnalyticsKpiSummary;
   irdTrend: IrdTrendPoint[];
+  irdCnSeries: IrdCnSeriesMeta[];
+  irdCnWeeklyTrend: IrdCnWeeklyPoint[];
+  irdCnTimestampTrend: IrdCnTimestampPoint[];
+  irdCnBySite: Record<string, SiteIrdCnChartData>;
   encoderBitrateTrend: EncoderBitratePoint[];
   bitrateSeriesKeys: string[];
   encoderEventTrend: EncoderEventPoint[];
@@ -159,6 +194,14 @@ export interface DashboardAnalyticsResult {
 }
 
 const PAD2 = (n: number) => String(n).padStart(2, '0');
+
+function getWibWeekIndex(iso: string): number {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 1;
+  const wib = new Date(d.getTime() + 7 * 60 * 60 * 1000);
+  const day = wib.getUTCDate();
+  return Math.min(4, Math.max(1, Math.ceil(day / 7)));
+}
 
 export function formatWibDateTime(iso: string): string {
   const d = new Date(iso);
@@ -625,6 +668,20 @@ export function computeDashboardAnalytics(params: {
       }
     >();
 
+    // Per-unit IRD C/N collector: siteCode::eqCode -> stats, weekly buckets (M1..M4), timestamp buckets
+    const irdCnUnitMap = new Map<
+      string,
+      {
+        siteCode: string;
+        eqCode: string;
+        deviceModel: string;
+        values: number[];
+        byWeek: Map<number, { sum: number; n: number }>;
+        byTs: Map<string, { sum: number; n: number }>;
+      }
+    >();
+    const allIrdCnTimestamps = new Set<string>();
+
     const bitrateBucket = new Map<string, { loggedAt: string; values: Map<string, { sum: number; n: number }> }>();
     const bitrateSeriesSet = new Set<string>();
 
@@ -739,6 +796,33 @@ export function computeDashboardAnalytics(params: {
           b.cnSum += val;
           b.cnN += 1;
           irdBucket.set(r.logged_at, b);
+
+          // Kumpulkan C/N per unit IRD (IRD-1, IRD-2, IRD-3, IRD-4...)
+          const unitId = `${r.site_code}::${r.eq_code}`;
+          let uEntry = irdCnUnitMap.get(unitId);
+          if (!uEntry) {
+            uEntry = {
+              siteCode: r.site_code,
+              eqCode: r.eq_code,
+              deviceModel: r.device_model,
+              values: [],
+              byWeek: new Map(),
+              byTs: new Map(),
+            };
+            irdCnUnitMap.set(unitId, uEntry);
+          }
+          uEntry.values.push(val);
+          const wk = getWibWeekIndex(r.logged_at);
+          const wkAgg = uEntry.byWeek.get(wk) ?? { sum: 0, n: 0 };
+          wkAgg.sum += val;
+          wkAgg.n += 1;
+          uEntry.byWeek.set(wk, wkAgg);
+
+          const tsAgg = uEntry.byTs.get(r.logged_at) ?? { sum: 0, n: 0 };
+          tsAgg.sum += val;
+          tsAgg.n += 1;
+          uEntry.byTs.set(r.logged_at, tsAgg);
+          allIrdCnTimestamps.add(r.logged_at);
 
           if (val < 10) {
             anomalies.push({
@@ -1010,6 +1094,92 @@ export function computeDashboardAnalytics(params: {
         programOut: b.poN > 0 ? round2(b.poSum / b.poN) : null,
       }));
 
+    // Susun seri C/N per unit IRD (IRD-1, IRD-2, IRD-3, IRD-4...) per site & untuk filter aktif
+    const unitsBySite = new Map<string, Array<(typeof irdCnUnitMap extends Map<string, infer V> ? V : never)>>();
+    for (const u of irdCnUnitMap.values()) {
+      const list = unitsBySite.get(u.siteCode) ?? [];
+      list.push(u);
+      unitsBySite.set(u.siteCode, list);
+    }
+
+    const isMultiSite = unitsBySite.size > 1;
+    const irdCnSeries: IrdCnSeriesMeta[] = [];
+    const irdCnBySite: Record<string, SiteIrdCnChartData> = {};
+    const activeUnitLookup = new Map<string, (typeof irdCnUnitMap extends Map<string, infer V> ? V : never)>();
+
+    const sortedSiteKeys = Array.from(unitsBySite.keys()).sort();
+    for (const sc of sortedSiteKeys) {
+      const siteUnits = (unitsBySite.get(sc) ?? []).sort((a, b) =>
+        a.eqCode.localeCompare(b.eqCode, undefined, { numeric: true })
+      );
+      const siteSeries: IrdCnSeriesMeta[] = [];
+      const siteWeeksPresent = new Set<number>();
+
+      siteUnits.forEach((u, idx) => {
+        const shortLabel = `IRD-${idx + 1}`;
+        const key = isMultiSite ? `${sc} ${shortLabel}` : shortLabel;
+        const sum = u.values.reduce((acc, v) => acc + v, 0);
+        const meta: IrdCnSeriesMeta = {
+          key,
+          shortLabel,
+          eqCode: u.eqCode,
+          deviceModel: u.deviceModel,
+          siteCode: sc,
+          cnAvg: u.values.length > 0 ? round2(sum / u.values.length) : null,
+          cnMedian: u.values.length > 0 ? round2(computeMedian(u.values)) : null,
+          cnMin: u.values.length > 0 ? round2(Math.min(...u.values)) : null,
+          cnMax: u.values.length > 0 ? round2(Math.max(...u.values)) : null,
+          samples: u.values.length,
+        };
+        siteSeries.push({ ...meta, key: shortLabel });
+        irdCnSeries.push(meta);
+        activeUnitLookup.set(key, u);
+        for (const wk of u.byWeek.keys()) siteWeeksPresent.add(wk);
+      });
+
+      const siteWeekIndices = Array.from(siteWeeksPresent).sort((a, b) => a - b);
+      const siteWeeklyTrend: IrdCnWeeklyPoint[] = siteWeekIndices.map((wk) => {
+        const pt: IrdCnWeeklyPoint = { weekLabel: `M${wk}`, weekIndex: wk };
+        siteUnits.forEach((u, idx) => {
+          const agg = u.byWeek.get(wk);
+          pt[`IRD-${idx + 1}`] = agg && agg.n > 0 ? round2(agg.sum / agg.n) : null;
+        });
+        return pt;
+      });
+
+      irdCnBySite[sc] = {
+        siteCode: sc,
+        series: siteSeries,
+        weeklyTrend: siteWeeklyTrend,
+      };
+    }
+
+    const activeWeeksPresent = new Set<number>();
+    for (const u of irdCnUnitMap.values()) {
+      for (const wk of u.byWeek.keys()) activeWeeksPresent.add(wk);
+    }
+    const sortedActiveWeeks = Array.from(activeWeeksPresent).sort((a, b) => a - b);
+    const irdCnWeeklyTrend: IrdCnWeeklyPoint[] = sortedActiveWeeks.map((wk) => {
+      const pt: IrdCnWeeklyPoint = { weekLabel: `M${wk}`, weekIndex: wk };
+      for (const meta of irdCnSeries) {
+        const u = activeUnitLookup.get(meta.key);
+        const agg = u?.byWeek.get(wk);
+        pt[meta.key] = agg && agg.n > 0 ? round2(agg.sum / agg.n) : null;
+      }
+      return pt;
+    });
+
+    const sortedIrdTs = Array.from(allIrdCnTimestamps).sort();
+    const irdCnTimestampTrend: IrdCnTimestampPoint[] = sortedIrdTs.map((ts) => {
+      const pt: IrdCnTimestampPoint = { tsLabel: formatWibShort(ts), loggedAt: ts };
+      for (const meta of irdCnSeries) {
+        const u = activeUnitLookup.get(meta.key);
+        const agg = u?.byTs.get(ts);
+        pt[meta.key] = agg && agg.n > 0 ? round2(agg.sum / agg.n) : null;
+      }
+      return pt;
+    });
+
     // Batasi maksimal 8 seri bitrate agar grafik tetap terbaca rapi
     const bitrateSeriesKeys = Array.from(bitrateSeriesSet).slice(0, 8);
     const encoderBitrateTrend: EncoderBitratePoint[] = Array.from(bitrateBucket.values())
@@ -1145,6 +1315,10 @@ export function computeDashboardAnalytics(params: {
     return {
       kpi,
       irdTrend,
+      irdCnSeries,
+      irdCnWeeklyTrend,
+      irdCnTimestampTrend,
+      irdCnBySite,
       encoderBitrateTrend,
       bitrateSeriesKeys,
       encoderEventTrend,
@@ -1161,6 +1335,10 @@ export function computeDashboardAnalytics(params: {
     includeOutliers,
     kpi: currentAgg.kpi,
     irdTrend: currentAgg.irdTrend,
+    irdCnSeries: currentAgg.irdCnSeries,
+    irdCnWeeklyTrend: currentAgg.irdCnWeeklyTrend,
+    irdCnTimestampTrend: currentAgg.irdCnTimestampTrend,
+    irdCnBySite: currentAgg.irdCnBySite,
     encoderBitrateTrend: currentAgg.encoderBitrateTrend,
     bitrateSeriesKeys: currentAgg.bitrateSeriesKeys,
     encoderEventTrend: currentAgg.encoderEventTrend,
